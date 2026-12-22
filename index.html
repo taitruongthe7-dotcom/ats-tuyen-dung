@@ -14,6 +14,8 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <!-- Supabase JS v2 (kết nối Backend / PostgreSQL / Auth / Storage thật) -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <!-- [SỬA] Nguồn dự phòng khi jsdelivr bị chặn -->
+  <script>window.supabase || document.write('<script src="https://unpkg.com/@supabase/supabase-js@2"><\/script>');</script>
   <script>
     tailwind.config = {
       theme: {
@@ -60,14 +62,22 @@
     /* =====================================================================
        ATS TUYỂN DỤNG — NHÓM 3, ICTU THÁI NGUYÊN (2026)
        Phiên bản chạy thực tế (Supabase PostgreSQL + Auth + Storage + RLS)
+       + Module Bài test Online (Trắc nghiệm tự chấm & Tự luận)
        ===================================================================== */
     const SUPABASE_URL = 'https://mmxgpxldjltkefpyomad.supabase.co';
     const SUPABASE_KEY = 'sb_publishable_dAmlDf8_Fh_UuAFYuka3PA_ZHKNWuoo';
+    if (!window.supabase) {
+      document.getElementById('app').innerHTML = `
+        <div style="max-width:520px;margin:15vh auto;padding:28px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;text-align:center;line-height:1.6">
+          <h2 style="font-size:20px;font-weight:700;margin:0 0 8px">Chưa kết nối được máy chủ</h2>
+          <p style="margin:0">Trang này cần Internet và phải mở bằng trình duyệt (Chrome, Edge). Khung xem trước không chạy được. Nếu bạn đang dùng trình duyệt, hãy kiểm tra mạng rồi tải lại trang.</p>
+        </div>`;
+      throw new Error('Không tải được thư viện Supabase');
+    }
     const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
       auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
     });
 
-    // Client phụ không lưu phiên (dùng cho Admin tạo user mới mà không đăng xuất phiên Admin)
     function createTempAuthClient() {
       return window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, {
         auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
@@ -83,6 +93,10 @@
     function formatMoney(v) {
       if (v === null || v === undefined || v === '' || isNaN(v)) return '—';
       return Number(v).toLocaleString('vi-VN') + ' đ';
+    }
+    function fmtScore(v) {
+      const n = Number(v ?? 0);
+      return Number.isInteger(n) ? String(n) : n.toFixed(1).replace('.', ',');
     }
     function nowStr() {
       const d = new Date();
@@ -103,11 +117,26 @@
       const p = n => String(n).padStart(2, '0');
       return `${p(d.getDate())}/${p(d.getMonth()+1)}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`;
     }
+    function fmtMMSS(sec) {
+      const s = Math.max(0, Math.floor(Number(sec) || 0));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    }
+    // [SỬA] Tin đã quá hạn nộp (d_han_nop dạng DD/MM/YYYY hoặc YYYY-MM-DD)
+    function isJobExpired(j) {
+      const t = String(j?.d_han_nop || '').trim();
+      let m = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+      let end = null;
+      if (m) end = new Date(+m[3], +m[2] - 1, +m[1], 23, 59, 59);
+      else if ((m = t.match(/^(\d{4})-(\d{2})-(\d{2})/))) end = new Date(+m[1], +m[2] - 1, +m[3], 23, 59, 59);
+      return !!end && Date.now() > end.getTime();
+    }
     function isOverdue48h(h) {
       if (!h || h.s_trang_thai !== 'Chờ sàng lọc' || !h.d_ngay_nop) return false;
       return (Date.now() - new Date(h.d_ngay_nop).getTime()) > 48 * 3600 * 1000;
     }
-    function copyText(text) {
+    function copyText(text, customMsg = null) {
       const ta = document.createElement('textarea');
       ta.value = text;
       ta.style.position = 'fixed';
@@ -116,7 +145,7 @@
       ta.select();
       try {
         document.execCommand('copy');
-        showToast('Đã sao chép: ' + text, 'success');
+        showToast(customMsg || ('Đã sao chép: ' + text), 'success');
       } catch (e) {
         showToast('Không thể sao chép tự động, vui lòng chọn và Ctrl+C.', 'warning');
       }
@@ -130,6 +159,11 @@
       const u8 = new Uint8Array(n);
       while (n--) u8[n] = bstr.charCodeAt(n);
       return new Blob([u8], { type: mime });
+    }
+    function defaultDeadlineISO(daysAhead = 3) {
+      const d = new Date(Date.now() + daysAhead * 86400 * 1000);
+      const p = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
     }
 
     /* =====================================================================
@@ -174,9 +208,7 @@
       return db.tblNguoiDung.find(u => name && u.s_ho_ten && name.includes(u.s_ho_ten)) || null;
     }
 
-    // Cropper modal state for HTML5 Canvas 1:1 circular crop -> 256x256 JPEG
     let cropState = { img: null, zoom: 1, x: 0, y: 0, dragging: false, lastX: 0, lastY: 0, callback: null };
-    let avatarPickerCtx = { target: null, avatar: null, color: AVATAR_COLORS[0] };
 
     function openCropModal(file, callback) {
       const validTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
@@ -259,9 +291,7 @@
       if (zv && !targetCanvas) zv.textContent = cropState.zoom.toFixed(1) + '×';
     }
 
-    function closeCropModal() {
-      document.getElementById('crop-overlay')?.remove();
-    }
+    function closeCropModal() { document.getElementById('crop-overlay')?.remove(); }
 
     function confirmCrop() {
       const out = document.createElement('canvas');
@@ -370,17 +400,25 @@
       tblOffer: [],
       tblThongBao: [],
       tblNhatKyHeThong: [],
-      emailTemplates: []
+      emailTemplates: [],
+      // Module Bài test Online
+      tblBaiTest: [],
+      tblCauHoiTest: [],
+      tblBaiLamUngVien: [],
+      testModuleReady: true
     };
 
     let state = {
       booting: true,
       busy: false,
       mode: 'public', // 'public' | 'login' | 'internal'
-      publicView: 'career', // 'career' | 'apply' | 'lookup'
+      publicView: 'career', // 'career' | 'apply' | 'lookup' | 'test'
       selectedTinId: '',
       internalPage: 'dashboard',
-      adminTab: 'users', // 'users' | 'catalog' | 'logs' | 'templates'
+      adminTab: 'users',
+      testsTab: 'submissions', // 'submissions' | 'bank'
+      testsFilterStatus: '',
+      testsFilterSearch: '',
       authUser: null,
       currentUser: null,
       mobileMenuOpen: false,
@@ -392,10 +430,11 @@
       cvFile: null,
       uploadedFileName: '',
       appDraft: { name:'', dob:'', email:'', phone:'', extra:'', salary:'', expYears:'1', edu:'', lang:'', skills:'', consentData:false, consentPool:true },
-      // Lookup
+      // Lookup & Online Test Room (candidate)
       lookupCode: '', lookupEmail: '', lookupResult: null, lookupNotFound: false,
+      testSession: null, // { data, answers, remainingSec, timerId, saveTimerId, lastSavedText, submitting }
       // Auth (UC01)
-      authTab: 'login', // 'login' | 'register'
+      authTab: 'login',
       regDraft: { name:'', phone:'', email:'', user:'', pass:'', pass2:'', agree:true },
       regResultMsg: '',
       loginPrefillEmail: '',
@@ -417,7 +456,7 @@
       scorecardLichId: '',
       scoreDraft: { lichId:'', scores:[4,4,4,4,4], note:'', conclusion:'Đạt' },
       // Log filter
-      logFilterText: '', logFilterAction: ''
+      logFilterText: ''
     };
     let chartInstances = {};
     let authListenerAttached = false;
@@ -439,10 +478,30 @@
       }
     }
 
+    async function loadTestData() {
+      if (!can('hoso', 'xem')) {
+        db.tblBaiTest = []; db.tblCauHoiTest = []; db.tblBaiLamUngVien = [];
+        return;
+      }
+      const [tRes, qRes, blRes] = await Promise.all([
+        sb.from('tbl_bai_test').select('*').order('created_at', { ascending: false }),
+        sb.from('tbl_cau_hoi_test').select('*').order('i_thu_tu', { ascending: true }),
+        sb.from('tbl_bai_lam_ung_vien').select('*').order('created_at', { ascending: false })
+      ]);
+      if (tRes.error || qRes.error || blRes.error) {
+        db.testModuleReady = false;
+        db.tblBaiTest = []; db.tblCauHoiTest = []; db.tblBaiLamUngVien = [];
+      } else {
+        db.testModuleReady = true;
+        db.tblBaiTest = tRes.data || [];
+        db.tblCauHoiTest = qRes.data || [];
+        db.tblBaiLamUngVien = blRes.data || [];
+      }
+    }
+
     async function loadInternalData() {
       if (!state.currentUser || state.currentUser.s_vai_tro === 'Ứng viên') return;
 
-      // 1) Load RBAC matrix first so can() reflects live PostgreSQL permissions
       const rpRes = await sb.from('role_permissions').select('*');
       if (!rpRes.error && rpRes.data) {
         const map = {};
@@ -472,10 +531,13 @@
           sb.from('tbl_cv').select('*').then(r => { if (!r.error) db.tblCV = r.data || []; }),
           sb.from('tbl_ky_nang_cv').select('*').then(r => { if (!r.error) db.tblKyNangCV = r.data || []; }),
           sb.from('tbl_lich_phong_van').select('*').order('d_thoi_gian', { ascending: true }).then(r => { if (!r.error) db.tblLichPhongVan = r.data || []; }),
-          sb.from('tbl_thanh_vien_phong_van').select('*').then(r => { if (!r.error) db.tblThanhVienPhongVan = r.data || []; })
+          sb.from('tbl_thanh_vien_phong_van').select('*').then(r => { if (!r.error) db.tblThanhVienPhongVan = r.data || []; }),
+          loadTestData()
         );
       } else {
-        db.tblUngVien = []; db.tblHoSoUngTuyen = []; db.tblCV = []; db.tblKyNangCV = []; db.tblLichPhongVan = []; db.tblThanhVienPhongVan = [];
+        db.tblUngVien = []; db.tblHoSoUngTuyen = []; db.tblCV = []; db.tblKyNangCV = [];
+        db.tblLichPhongVan = []; db.tblThanhVienPhongVan = [];
+        db.tblBaiTest = []; db.tblCauHoiTest = []; db.tblBaiLamUngVien = [];
       }
 
       if (can('diem', 'xem')) {
@@ -502,7 +564,6 @@
 
       await Promise.all(tasks);
 
-      // Keep selections valid
       if (!db.tblLichPhongVan.some(l => l.s_ma_lich === state.scorecardLichId)) {
         state.scorecardLichId = db.tblLichPhongVan[0]?.s_ma_lich || '';
       }
@@ -574,6 +635,7 @@
         case 'requisitions': return can('yc', 'xem');
         case 'jobs': return can('yc', 'xem');
         case 'candidates': return can('hoso', 'xem');
+        case 'tests': return can('hoso', 'xem');
         case 'interviews': return can('hoso', 'xem');
         case 'scorecard': return can('diem', 'xem');
         case 'offers': return can('offer', 'xem') || role === 'Chuyên viên HR';
@@ -596,7 +658,7 @@
       el.className = `pointer-events-auto rounded-xl px-4 py-3 text-sm font-medium shadow-lg flex items-center gap-2 transition-all ${colors[type] || colors.info}`;
       el.innerHTML = `<span>${esc(msg)}</span>`;
       root.appendChild(el);
-      setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 250); }, 3600);
+      setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 250); }, 3800);
     }
 
     function openModal(html, maxW = 'max-w-xl') {
@@ -614,11 +676,15 @@
         'Chờ duyệt': 'bg-amber-100 text-amber-800',
         'Chờ sàng lọc': 'bg-amber-100 text-amber-800',
         'Đang chấm': 'bg-amber-100 text-amber-800',
+        'Chờ chấm': 'bg-amber-100 text-amber-800',
         'Chờ xác nhận': 'bg-amber-100 text-amber-800',
         'Nháp': 'bg-slate-100 text-slate-600',
+        'Chưa làm': 'bg-slate-100 text-slate-600',
         'Đã duyệt': 'bg-emerald-100 text-emerald-700',
-        'Đã nộp': 'bg-emerald-100 text-emerald-700',
+        'Đã nộp': 'bg-blue-100 text-blue-700',
+        'Đã chấm': 'bg-emerald-100 text-emerald-700',
         'Hoạt động': 'bg-emerald-100 text-emerald-700',
+        'Đang mở': 'bg-emerald-100 text-emerald-700',
         'Trong khung': 'bg-emerald-100 text-emerald-700',
         'Đạt': 'bg-emerald-100 text-emerald-700',
         'Chờ duyệt Offer': 'bg-emerald-100 text-emerald-700',
@@ -630,7 +696,10 @@
         'Mời phỏng vấn': 'bg-blue-100 text-blue-700',
         'Chuyên viên HR': 'bg-blue-100 text-blue-700',
         'Đã gửi Offer': 'bg-blue-100 text-blue-700',
+        'Trắc nghiệm': 'bg-blue-100 text-blue-700',
+        'Tự luận': 'bg-indigo-100 text-indigo-700',
         'Đang làm bài test': 'bg-purple-100 text-purple-700',
+        'Đang làm': 'bg-purple-100 text-purple-700',
         'Ban Giám đốc': 'bg-purple-100 text-purple-700',
         'Hiring Manager': 'bg-emerald-100 text-emerald-700',
         'Hội đồng PV': 'bg-teal-100 text-teal-700',
@@ -654,12 +723,44 @@
     function getCV(maHS) { return db.tblCV.find(x => x.s_ma_hs === maHS) || { s_tep_dinh_kem:'—', s_storage_path:null, i_so_nam_kinh_nghiem:0, s_trinh_do:'—', s_ngoai_ngu:'—' }; }
     function getSkills(maHS) { return db.tblKyNangCV.filter(x => x.s_ma_hs === maHS).map(x => x.s_ky_nang); }
     function getUserById(maND) { return db.tblNguoiDung.find(x => x.s_ma_nd === maND) || null; }
+    function getTestById(maTest) { return db.tblBaiTest.find(x => x.s_ma_test === maTest) || null; }
+    function getQuestionsOfTest(maTest) {
+      return db.tblCauHoiTest.filter(q => q.s_ma_test === maTest).sort((a, b) => (a.i_thu_tu - b.i_thu_tu) || a.s_ma_cau_hoi.localeCompare(b.s_ma_cau_hoi));
+    }
+    function getSubmissionsOfHS(maHS) {
+      return db.tblBaiLamUngVien.filter(b => b.s_ma_hs === maHS);
+    }
+    function copyTestInviteMessage(uvName, viTri, testTitle, maTraCuu, hanNop) {
+      const url = window.location.origin + window.location.pathname;
+      const msg = `Chào ${uvName},\nMời bạn làm bài test "${testTitle}" cho vị trí ${viTri}.\n- Truy cập: ${url}\n- Chọn mục "Tra cứu hồ sơ" và nhập Mã tra cứu: ${maTraCuu} cùng email ứng tuyển của bạn.\n- Hạn hoàn thành: ${hanNop ? fmtDate(hanNop) : 'sớm nhất có thể'}.\nChúc bạn làm bài tốt!`;
+      copyText(msg, 'Đã sao chép lời mời & mã tra cứu làm bài test!');
+    }
+
+    function clearTestTimers() {
+      if (state.testSession?.timerId) { clearInterval(state.testSession.timerId); state.testSession.timerId = null; }
+      if (state.testSession?.saveTimerId) { clearTimeout(state.testSession.saveTimerId); state.testSession.saveTimerId = null; }
+    }
 
     /* =====================================================================
        RENDER ROOT
        ===================================================================== */
+    // [SỬA] Vẽ lại màn hình nhưng giữ nguyên con trỏ trong ô đang gõ
     function render() {
       const app = document.getElementById('app');
+      const ae = document.activeElement;
+      const typing = ae && app.contains(ae) && /^(INPUT|TEXTAREA)$/.test(ae.tagName) ? ae : null;
+      const key = typing ? (typing.id ? '#' + typing.id : `${typing.tagName}[placeholder="${CSS.escape(typing.placeholder || '')}"]`) : '';
+      let sel = null;
+      try { if (typing) sel = [typing.selectionStart, typing.selectionEnd]; } catch (e) { sel = null; }
+      renderScreen(app);
+      if (!key) return;
+      const el = app.querySelector(key);
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      try { if (sel && sel[0] !== null) el.setSelectionRange(sel[0], sel[1]); } catch (e) { /* ô không hỗ trợ */ }
+    }
+
+    function renderScreen(app) {
       if (state.booting) {
         app.innerHTML = `
           <div class="min-h-screen flex flex-col items-center justify-center bg-surface text-slate-600 gap-3 p-6">
@@ -672,11 +773,13 @@
       if (state.mode === 'public') {
         app.innerHTML = renderPublicLayout();
       } else if (state.mode === 'login') {
+        clearTestTimers();
         app.innerHTML = renderLoginScreen();
         if (state.authTab === 'register' && state.regDraft.pass) {
           updatePwdStrength(state.regDraft.pass);
         }
       } else {
+        clearTestTimers();
         if (!state.currentUser || state.currentUser.s_vai_tro === 'Ứng viên') {
           state.mode = 'public';
           app.innerHTML = renderPublicLayout();
@@ -692,24 +795,27 @@
     }
 
     /* =====================================================================
-       1. PUBLIC CANDIDATE PORTAL (UC04, UC05, UC06, UC12)
+       1. PUBLIC CANDIDATE PORTAL (UC04, UC05, UC06, UC12 + BÀI TEST ONLINE)
        ===================================================================== */
     function renderPublicLayout() {
       let body = '';
       if (state.publicView === 'career') body = renderCareerSite();
       else if (state.publicView === 'apply') body = renderApplyForm();
+      else if (state.publicView === 'test' && state.testSession) body = renderTestRoom();
       else body = renderLookupPortal();
 
       const u = state.currentUser;
+      const inTest = state.publicView === 'test' && state.testSession;
       return `
         <div class="min-h-screen flex flex-col bg-surface">
+          ${inTest ? '' : `
           <header class="bg-white border-b border-slate-200 sticky top-0 z-30 no-print">
             <div class="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
               <button onclick="state.publicView='career';render();" class="flex items-center gap-2 text-left">
                 <span class="text-lg sm:text-xl font-bold text-navy-800">Cơ hội nghề nghiệp</span>
               </button>
               <div class="flex items-center gap-2 sm:gap-4 text-sm font-medium">
-                <button onclick="state.publicView='lookup';render();" class="text-slate-600 hover:text-brand-600 transition px-2.5 py-1.5 rounded-lg ${state.publicView==='lookup'?'text-brand-600 font-semibold bg-blue-50':''}">Tra cứu hồ sơ</button>
+                <button onclick="state.publicView='lookup';render();" class="text-slate-600 hover:text-brand-600 transition px-2.5 py-1.5 rounded-lg ${state.publicView==='lookup'?'text-brand-600 font-semibold bg-blue-50':''}">Tra cứu & Làm bài test</button>
                 ${u ? `
                   <div class="flex items-center gap-2">
                     ${u.s_vai_tro !== 'Ứng viên' ? `<button onclick="state.mode='internal';render();" class="bg-brand-600 hover:bg-brand-700 text-white px-3 py-1.5 rounded-lg text-xs sm:text-sm font-semibold">Vào quản trị</button>` : ''}
@@ -724,11 +830,12 @@
                 `}
               </div>
             </div>
-          </header>
+          </header>`}
           <main class="flex-1">${body}</main>
+          ${inTest ? '' : `
           <footer class="py-5 text-center text-xs text-slate-500 border-t border-slate-200 bg-white mt-10">
             Dự án Phân tích Thiết kế Hệ thống (ATS) — Nhóm 3 · ICTU Thái Nguyên, 2026
-          </footer>
+          </footer>`}
         </div>`;
     }
 
@@ -803,7 +910,7 @@
                   </div>
                   <div class="flex items-center gap-2 shrink-0">
                     <button onclick="openJobDetail('${esc(j.s_ma_tin)}')" class="px-3.5 py-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-sm font-medium text-slate-700">Xem chi tiết</button>
-                    <button onclick="startApply('${esc(j.s_ma_tin)}')" class="px-5 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold transition">Ứng tuyển</button>
+                    ${isJobExpired(j) ? `<button disabled class="px-5 py-2 rounded-lg bg-slate-200 text-slate-500 text-sm font-semibold cursor-not-allowed">Đã hết hạn</button>` : `<button onclick="startApply('${esc(j.s_ma_tin)}')" class="px-5 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold transition">Ứng tuyển</button>`}
                   </div>
                 </div>`).join('') : `
                 <div class="card p-10 text-center text-slate-500">
@@ -839,12 +946,13 @@
           </div>
           <div class="mt-6 flex justify-end gap-2">
             <button onclick="closeModal()" class="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium">Đóng</button>
-            <button onclick="closeModal();startApply('${esc(j.s_ma_tin)}')" class="px-5 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold">Ứng tuyển ngay</button>
+            ${isJobExpired(j) ? `<span class="px-5 py-2 rounded-lg bg-slate-200 text-slate-500 text-sm font-semibold">Đã hết hạn nộp</span>` : `<button onclick="closeModal();startApply('${esc(j.s_ma_tin)}')" class="px-5 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-sm font-semibold">Ứng tuyển ngay</button>`}
           </div>
         </div>`);
     }
 
     function startApply(maTin) {
+      if (isJobExpired(db.tblTinTuyenDung.find(x => x.s_ma_tin === maTin))) { showToast('Tin tuyển dụng này đã hết hạn nộp hồ sơ.', 'warning'); return; }
       state.selectedTinId = maTin;
       state.publicView = 'apply';
       state.cvFile = null;
@@ -897,30 +1005,12 @@
           <form onsubmit="submitApplication(event)" class="card p-6 space-y-4">
             <h2 class="text-lg font-bold text-slate-900">Thông tin ứng viên</h2>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-              <div>
-                <label class="block font-semibold text-slate-700 mb-1">Họ và tên *</label>
-                <input id="app-name" required value="${esc(d.name)}" oninput="state.appDraft.name=this.value" placeholder="Nguyễn Văn A" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
-              <div>
-                <label class="block font-semibold text-slate-700 mb-1">Ngày sinh</label>
-                <input id="app-dob" value="${esc(d.dob)}" oninput="state.appDraft.dob=this.value" placeholder="DD/MM/YYYY" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
-              <div>
-                <label class="block font-semibold text-slate-700 mb-1">Email *</label>
-                <input id="app-email" type="email" required value="${esc(d.email)}" oninput="state.appDraft.email=this.value" placeholder="ban@email.com" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
-              <div>
-                <label class="block font-semibold text-slate-700 mb-1">Số điện thoại *</label>
-                <input id="app-phone" required value="${esc(d.phone)}" oninput="state.appDraft.phone=this.value" placeholder="09xxxxxxxx" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
-              <div>
-                <label class="block font-semibold text-slate-700 mb-1">${esc(j.s_cau_hoi_rieng || 'Câu hỏi riêng của vị trí')}</label>
-                <input id="app-extra" value="${esc(d.extra)}" oninput="state.appDraft.extra=this.value" placeholder="Nhập câu trả lời" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
-              <div>
-                <label class="block font-semibold text-slate-700 mb-1">Mức lương mong muốn</label>
-                <input id="app-salary" value="${esc(d.salary)}" oninput="state.appDraft.salary=this.value" placeholder="VD: 18 – 22 triệu" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
+              <div><label class="block font-semibold text-slate-700 mb-1">Họ và tên *</label><input id="app-name" required value="${esc(d.name)}" oninput="state.appDraft.name=this.value" placeholder="Nguyễn Văn A" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+              <div><label class="block font-semibold text-slate-700 mb-1">Ngày sinh</label><input id="app-dob" value="${esc(d.dob)}" oninput="state.appDraft.dob=this.value" placeholder="DD/MM/YYYY" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+              <div><label class="block font-semibold text-slate-700 mb-1">Email *</label><input id="app-email" type="email" required value="${esc(d.email)}" oninput="state.appDraft.email=this.value" placeholder="ban@email.com" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+              <div><label class="block font-semibold text-slate-700 mb-1">Số điện thoại *</label><input id="app-phone" required value="${esc(d.phone)}" oninput="state.appDraft.phone=this.value" placeholder="09xxxxxxxx" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+              <div><label class="block font-semibold text-slate-700 mb-1">${esc(j.s_cau_hoi_rieng || 'Câu hỏi riêng của vị trí')}</label><input id="app-extra" value="${esc(d.extra)}" oninput="state.appDraft.extra=this.value" placeholder="Nhập câu trả lời" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+              <div><label class="block font-semibold text-slate-700 mb-1">Mức lương mong muốn</label><input id="app-salary" value="${esc(d.salary)}" oninput="state.appDraft.salary=this.value" placeholder="VD: 18 – 22 triệu" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
             </div>
             <div class="text-sm">
               <label class="block font-semibold text-slate-700 mb-1">Tệp CV (PDF, DOC, DOCX — tối đa 5 MB) *</label>
@@ -955,26 +1045,14 @@
               <h2 class="text-lg font-bold text-slate-900">Tóm tắt hồ sơ / Kỹ năng</h2>
               <p class="text-xs text-slate-500 mt-1">Điền thông tin để bộ phận nhân sự sàng lọc nhanh hơn.</p>
             </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-700 mb-1">Kỹ năng nổi bật (phân cách bằng dấu phẩy)</label>
-              <input id="app-skills" value="${esc(d.skills)}" oninput="state.appDraft.skills=this.value" placeholder="VD: Java, Spring Boot, SQL, Docker" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-            </div>
+            <div><label class="block text-xs font-semibold text-slate-700 mb-1">Kỹ năng nổi bật (phân cách bằng dấu phẩy)</label><input id="app-skills" value="${esc(d.skills)}" oninput="state.appDraft.skills=this.value" placeholder="VD: Java, Spring Boot, SQL, Docker" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
             <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block text-xs font-semibold text-slate-700 mb-1">Số năm kinh nghiệm</label>
-                <input id="app-exp" type="number" min="0" max="50" value="${esc(d.expYears)}" oninput="state.appDraft.expYears=this.value" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
-              <div>
-                <label class="block text-xs font-semibold text-slate-700 mb-1">Ngoại ngữ</label>
-                <input id="app-lang" value="${esc(d.lang)}" oninput="state.appDraft.lang=this.value" placeholder="VD: Tiếng Anh B2" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-              </div>
+              <div><label class="block text-xs font-semibold text-slate-700 mb-1">Số năm kinh nghiệm</label><input id="app-exp" type="number" min="0" max="50" value="${esc(d.expYears)}" oninput="state.appDraft.expYears=this.value" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+              <div><label class="block text-xs font-semibold text-slate-700 mb-1">Ngoại ngữ</label><input id="app-lang" value="${esc(d.lang)}" oninput="state.appDraft.lang=this.value" placeholder="VD: Tiếng Anh B2" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
             </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-700 mb-1">Trình độ / Học vấn</label>
-              <input id="app-edu" value="${esc(d.edu)}" oninput="state.appDraft.edu=this.value" placeholder="VD: Kỹ sư CNTT" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-            </div>
+            <div><label class="block text-xs font-semibold text-slate-700 mb-1">Trình độ / Học vấn</label><input id="app-edu" value="${esc(d.edu)}" oninput="state.appDraft.edu=this.value" placeholder="VD: Kỹ sư CNTT" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
             <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-3.5 text-xs text-emerald-800 leading-relaxed">
-              Không cần tạo tài khoản. Sau khi nộp thành công, bạn sẽ nhận ngay <strong>Mã tra cứu bảo mật 12 ký tự</strong> để kiểm tra trạng thái hồ sơ.
+              Không cần tạo tài khoản. Sau khi nộp thành công, bạn sẽ nhận ngay <strong>Mã tra cứu bảo mật 12 ký tự</strong> để kiểm tra tiến độ và <strong>làm bài test trực tuyến</strong> nếu được mời.
             </div>
           </div>
         </div>`;
@@ -985,14 +1063,8 @@
       const f = e.target.files[0];
       if (!f) return;
       const ext = (f.name.split('.').pop() || '').toLowerCase();
-      if (!['pdf', 'doc', 'docx'].includes(ext)) {
-        showToast('Chỉ chấp nhận tệp CV định dạng PDF, DOC hoặc DOCX.', 'error');
-        return;
-      }
-      if (f.size > 5 * 1024 * 1024) {
-        showToast('Tệp vượt quá dung lượng tối đa 5 MB.', 'error');
-        return;
-      }
+      if (!['pdf', 'doc', 'docx'].includes(ext)) { showToast('Chỉ chấp nhận tệp CV định dạng PDF, DOC hoặc DOCX.', 'error'); return; }
+      if (f.size > 5 * 1024 * 1024) { showToast('Tệp vượt quá dung lượng tối đa 5 MB.', 'error'); return; }
       state.cvFile = f;
       state.uploadedFileName = f.name;
       render();
@@ -1002,30 +1074,21 @@
       e.preventDefault();
       syncAppDraft();
       const d = state.appDraft;
-      if (!d.consentData) {
-        showToast('Bạn cần đồng ý xử lý dữ liệu cá nhân để nộp hồ sơ.', 'error'); return;
-      }
-      if (!/^0\d{9}$/.test(d.phone.trim())) {
-        showToast('Số điện thoại phải gồm 10 chữ số và bắt đầu bằng số 0.', 'error'); return;
-      }
-      if (!state.cvFile) {
-        showToast('Vui lòng chọn tệp CV (PDF/DOC/DOCX) trước khi nộp.', 'error'); return;
-      }
+      if (!d.consentData) { showToast('Bạn cần đồng ý xử lý dữ liệu cá nhân để nộp hồ sơ.', 'error'); return; }
+      if (!/^0\d{9}$/.test(d.phone.trim())) { showToast('Số điện thoại phải gồm 10 chữ số và bắt đầu bằng số 0.', 'error'); return; }
+      if (!state.cvFile) { showToast('Vui lòng chọn tệp CV (PDF/DOC/DOCX) trước khi nộp.', 'error'); return; }
 
       const btn = document.getElementById('btn-submit-app');
       if (btn) { btn.disabled = true; btn.textContent = 'Đang tải CV & gửi hồ sơ...'; }
 
       try {
-        // 1) Upload thật file CV lên bucket riêng tư cv-files
         const ext = (state.cvFile.name.split('.').pop() || 'pdf').toLowerCase().replace(/[^a-z0-9]/g, '');
         const storagePath = `uploads/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
         const upRes = await sb.storage.from('cv-files').upload(storagePath, state.cvFile, {
-          contentType: state.cvFile.type || 'application/pdf',
-          upsert: false
+          contentType: state.cvFile.type || 'application/pdf', upsert: false
         });
         if (upRes.error) throw new Error('Lỗi tải lên tệp CV: ' + upRes.error.message);
 
-        // 2) Gọi RPC PostgreSQL SECURITY DEFINER để ghi hồ sơ an toàn
         const skillsArr = (d.skills || '').split(',').map(s => s.trim()).filter(Boolean);
         const { data, error } = await sb.rpc('nop_ho_so_ung_tuyen', {
           p_ma_tin: state.selectedTinId,
@@ -1047,12 +1110,14 @@
 
         const maHS = data.ma_hs;
         const maTraCuu = data.ma_tra_cuu;
+        state.lookupCode = maTraCuu;
+        state.lookupEmail = d.email.trim();
         showToast('Nộp hồ sơ thành công!', 'success');
         openModal(`
           <div class="p-6 text-center space-y-4">
             <div class="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center text-2xl mx-auto">✓</div>
             <h3 class="text-xl font-bold text-slate-900">Nộp hồ sơ thành công!</h3>
-            <p class="text-sm text-slate-600">Hãy lưu lại <strong>Mã tra cứu bảo mật</strong> bên dưới để theo dõi tiến trình xét duyệt với email <strong>${esc(d.email)}</strong>.</p>
+            <p class="text-sm text-slate-600">Hãy lưu lại <strong>Mã tra cứu bảo mật</strong> bên dưới để theo dõi tiến trình và làm bài test với email <strong>${esc(d.email)}</strong>.</p>
             <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2">
               <div class="text-xs text-slate-500">Mã hồ sơ: <strong>${esc(maHS)}</strong></div>
               <div class="text-xs text-slate-500">Mã tra cứu bảo mật (12 ký tự)</div>
@@ -1060,7 +1125,7 @@
               <button type="button" onclick="copyText('${esc(maTraCuu)}')" class="mt-1 px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold">📋 Sao chép mã tra cứu</button>
             </div>
             <div class="flex flex-wrap justify-center gap-2">
-              <button onclick="closeModal();state.lookupCode='${esc(maTraCuu)}';state.lookupEmail='${esc(d.email.trim())}';state.publicView='lookup';doLookup();render();" class="px-5 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold">Tra cứu hồ sơ ngay</button>
+              <button onclick="closeModal();state.publicView='lookup';doLookup();" class="px-5 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold">Tra cứu hồ sơ ngay</button>
               <button onclick="closeModal();state.publicView='career';render();" class="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium">Về trang việc làm</button>
             </div>
           </div>`);
@@ -1075,10 +1140,11 @@
     function renderLookupPortal() {
       const hs = state.lookupResult;
       const steps = ['Chờ sàng lọc', 'Đang làm bài test', 'Mời phỏng vấn', 'Chờ duyệt Offer', 'Đã gửi Offer', 'Nhận việc'];
+      const tests = Array.isArray(hs?.a_bai_test) ? hs.a_bai_test : [];
       return `
         <div class="max-w-3xl mx-auto px-4 sm:px-6 py-8">
           <form onsubmit="event.preventDefault();state.lookupCode=document.getElementById('lk-code').value.trim();state.lookupEmail=document.getElementById('lk-email').value.trim();doLookup();" class="card p-6">
-            <h1 class="text-xl font-bold text-navy-800 mb-1">Tra cứu trạng thái hồ sơ (UC12)</h1>
+            <h1 class="text-xl font-bold text-navy-800 mb-1">Tra cứu trạng thái hồ sơ & Làm bài test (UC12)</h1>
             <p class="text-sm text-slate-500 mb-4">Nhập <strong>mã tra cứu bảo mật 12 ký tự</strong> nhận được khi nộp hồ sơ và email ứng tuyển.</p>
             <div class="grid grid-cols-1 sm:grid-cols-[1fr_1.3fr_auto] gap-3">
               <input id="lk-code" required value="${esc(state.lookupCode)}" placeholder="Mã tra cứu 12 ký tự" class="border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono uppercase" />
@@ -1106,6 +1172,56 @@
                   return `<div class="px-3 py-1.5 rounded-lg text-xs font-semibold border ${active ? 'bg-blue-50 border-brand-600 text-brand-600' : 'bg-slate-50 border-slate-200 text-slate-400'}">${idx+1}. ${st}</div>`;
                 }).join('')}
               </div>
+
+              ${tests.length ? `
+                <div class="border-t border-slate-100 pt-4 space-y-3">
+                  <h3 class="text-sm font-bold text-navy-800">📝 Bài test trực tuyến của bạn (${tests.length})</h3>
+                  ${tests.map(t => {
+                    const expired = t.s_trang_thai === 'Chưa làm' && t.d_han_nop && new Date() > new Date(t.d_han_nop);
+                    const done = ['Đã nộp', 'Đã chấm'].includes(t.s_trang_thai);
+                    return `
+                      <div class="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5">
+                        <div class="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <div class="font-bold text-slate-900">${esc(t.s_tieu_de)}</div>
+                            <div class="text-xs text-slate-500 mt-0.5">
+                              ⏱ ${t.i_thoi_gian_phut} phút · Điểm đạt: ${t.i_diem_dat}%
+                              ${t.d_han_nop ? ` · Hạn nộp: <strong>${esc(fmtDate(t.d_han_nop))}</strong>` : ''}
+                            </div>
+                          </div>
+                          <div class="flex items-center gap-1.5">
+                            ${statusBadge(t.s_trang_thai)}
+                            ${done ? statusBadge(t.s_ket_qua) : ''}
+                          </div>
+                        </div>
+                        ${t.s_mo_ta ? `<p class="text-xs text-slate-600">${esc(t.s_mo_ta)}</p>` : ''}
+                        ${done ? `
+                          <div class="bg-white border border-slate-200 rounded-lg p-3 text-xs space-y-1">
+                            <div>Điểm số: <strong class="text-brand-600 text-sm">${fmtScore(t.f_tong_diem)} / ${fmtScore(t.f_diem_toi_da)}</strong>
+                              ${t.s_trang_thai === 'Đã nộp' ? `<span class="text-amber-700 font-medium">(Đã tự chấm trắc nghiệm: ${fmtScore(t.f_diem_trac_nghiem)}đ · Đang chờ HR chấm tự luận)</span>` : ''}
+                            </div>
+                            ${t.d_nop_bai ? `<div class="text-slate-500">Nộp lúc: ${esc(fmtDateTime(t.d_nop_bai))}</div>` : ''}
+                            ${t.s_nhan_xet_hr ? `<div class="text-slate-700 pt-1"><strong>Nhận xét từ HR:</strong> ${esc(t.s_nhan_xet_hr)}</div>` : ''}
+                          </div>
+                        ` : expired ? `
+                          <div class="text-xs font-semibold text-rose-600">Bài test đã quá hạn hoàn thành. Vui lòng liên hệ bộ phận Nhân sự để được gia hạn.</div>
+                        ` : `
+                          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <span class="text-[11px] text-slate-500">${t.s_trang_thai === 'Đang làm' ? 'Bài làm của bạn đã được lưu nháp — bấm để làm tiếp.' : 'Đồng hồ sẽ bắt đầu đếm ngay khi bạn nhấn nút Bắt đầu.'}</span>
+                            <button onclick="startOnlineTest('${esc(t.s_ma_bai_lam)}')" class="px-4 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold shadow-sm">
+                              ${t.s_trang_thai === 'Đang làm' ? '↻ Tiếp tục làm bài' : '▶ Bắt đầu làm bài test'}
+                            </button>
+                          </div>
+                        `}
+                      </div>`;
+                  }).join('')}
+                </div>
+              ` : hs.s_trang_thai === 'Đang làm bài test' ? `
+                <div class="rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800">
+                  Hồ sơ đang ở vòng <strong>Đang làm bài test</strong>. Bộ phận Nhân sự đang chuẩn bị đề thi — vui lòng quay lại kiểm tra sau ít phút!
+                </div>
+              ` : ''}
+
               <div>
                 <h3 class="text-sm font-bold text-slate-800 mb-2">Lịch sử xử lý</h3>
                 <ul class="space-y-2 text-sm">
@@ -1137,6 +1253,309 @@
         state.lookupNotFound = false;
       }
       render();
+    }
+
+    /* ---------- PHÒNG LÀM BÀI TEST TRỰC TUYẾN (ỨNG VIÊN) ---------- */
+    async function startOnlineTest(maBaiLam) {
+      try {
+        const { data, error } = await sb.rpc('bat_dau_lam_bai_test', {
+          p_ma_tra_cuu: state.lookupCode.trim(),
+          p_email: state.lookupEmail.trim(),
+          p_ma_bai_lam: maBaiLam
+        });
+        if (error) throw error;
+        if (!data || !Array.isArray(data.questions) || !data.questions.length) {
+          showToast('Bài test này chưa có câu hỏi nào. Vui lòng liên hệ Nhân sự.', 'warning');
+          return;
+        }
+        clearTestTimers();
+        state.testSession = {
+          data,
+          answers: { ...(data.a_tra_loi || {}) },
+          remainingSec: Number(data.i_con_lai_giay ?? (data.i_thoi_gian_phut * 60)),
+          timerId: null,
+          saveTimerId: null,
+          lastSavedText: '',
+          submitting: false
+        };
+        if (state.testSession.remainingSec <= 0) {
+          showToast('Đã hết thời gian làm bài, hệ thống đang tự động nộp bài...', 'warning');
+          await submitOnlineTest(true);
+          return;
+        }
+        state.publicView = 'test';
+        render();
+        window.scrollTo(0, 0);
+        startTestCountdown();
+      } catch (err) {
+        showToast(err.message || 'Không thể mở bài test.', 'error');
+      }
+    }
+
+    function startTestCountdown() {
+      if (!state.testSession) return;
+      if (state.testSession.timerId) clearInterval(state.testSession.timerId);
+      // [SỬA] Tính theo mốc hết giờ, không trừ dần từng giây (tab ẩn hoặc máy ngủ sẽ làm đồng hồ chạy chậm)
+      if (!state.testSession.endAt) state.testSession.endAt = Date.now() + state.testSession.remainingSec * 1000;
+      state.testSession.timerId = setInterval(() => {
+        if (!state.testSession) { clearTestTimers(); return; }
+        state.testSession.remainingSec = Math.max(0, Math.ceil((state.testSession.endAt - Date.now()) / 1000));
+        const s = state.testSession.remainingSec;
+        const txt = document.getElementById('test-timer-text');
+        const badge = document.getElementById('test-timer-badge');
+        if (txt) txt.textContent = fmtMMSS(s);
+        if (badge) {
+          if (s <= 60) badge.className = 'px-3.5 py-1.5 rounded-full font-mono font-bold text-sm bg-rose-600 text-white animate-pulse';
+          else if (s <= 300) badge.className = 'px-3.5 py-1.5 rounded-full font-mono font-bold text-sm bg-amber-100 text-amber-800 border border-amber-300';
+          else badge.className = 'px-3.5 py-1.5 rounded-full font-mono font-bold text-sm bg-blue-50 text-navy-800 border border-blue-200';
+        }
+        if (s <= 0) {
+          clearInterval(state.testSession.timerId);
+          state.testSession.timerId = null;
+          showToast('Đã hết giờ! Hệ thống tự động nộp bài của bạn.', 'warning');
+          submitOnlineTest(true);
+        }
+      }, 1000);
+    }
+
+    function countAnsweredQuestions() {
+      const ts = state.testSession;
+      if (!ts) return { done: 0, total: 0 };
+      const qs = ts.data.questions || [];
+      let done = 0;
+      qs.forEach(q => {
+        const val = ts.answers[q.s_ma_cau_hoi];
+        if (q.s_loai === 'Trắc nghiệm') {
+          if (val !== undefined && val !== null && val !== '') done++;
+        } else {
+          if (String(val || '').trim().length > 0) done++;
+        }
+      });
+      return { done, total: qs.length };
+    }
+
+    function updateTestProgressDOM() {
+      const { done, total } = countAnsweredQuestions();
+      const el = document.getElementById('test-progress-text');
+      if (el) el.textContent = `Đã trả lời ${done}/${total} câu`;
+      const bar = document.getElementById('test-progress-bar');
+      if (bar) bar.style.width = `${total ? Math.round((done * 100) / total) : 0}%`;
+    }
+
+    function selectMcqOption(qId, optIdx) {
+      if (!state.testSession) return;
+      state.testSession.answers[qId] = optIdx;
+      const group = document.querySelectorAll(`[data-qopt="${qId}"]`);
+      group.forEach(btn => {
+        const isSelected = Number(btn.getAttribute('data-idx')) === optIdx;
+        btn.className = `w-full text-left flex items-center gap-3 p-3.5 rounded-xl border-2 transition ${isSelected ? 'border-brand-600 bg-blue-50 text-navy-900 font-semibold' : 'border-slate-200 bg-white hover:border-blue-300 text-slate-700'}`;
+        const pill = btn.querySelector('.opt-pill');
+        if (pill) {
+          pill.className = `opt-pill w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${isSelected ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'}`;
+        }
+      });
+      updateTestProgressDOM();
+      scheduleTestAutosave();
+    }
+
+    function handleEssayInput(qId, val) {
+      if (!state.testSession) return;
+      state.testSession.answers[qId] = val;
+      const cnt = document.getElementById(`essay-cnt-${qId}`);
+      if (cnt) cnt.textContent = `${val.length} ký tự`;
+      updateTestProgressDOM();
+      scheduleTestAutosave();
+    }
+
+    function scheduleTestAutosave() {
+      if (!state.testSession) return;
+      if (state.testSession.saveTimerId) clearTimeout(state.testSession.saveTimerId);
+      const lbl = document.getElementById('test-saved-status');
+      if (lbl) lbl.textContent = 'Đang lưu nháp...';
+      state.testSession.saveTimerId = setTimeout(() => saveTestDraft(true), 1400);
+    }
+
+    async function saveTestDraft(silent = false) {
+      if (!state.testSession) return;
+      try {
+        const { data, error } = await sb.rpc('luu_nhap_bai_test', {
+          p_ma_tra_cuu: state.lookupCode.trim(),
+          p_email: state.lookupEmail.trim(),
+          p_ma_bai_lam: state.testSession.data.s_ma_bai_lam,
+          p_tra_loi: state.testSession.answers
+        });
+        if (error) throw error;
+        if (!state.testSession) return;
+        if (data && data.saved === false) throw new Error('bài đã nộp hoặc đã hết giờ');
+        const p = n => String(n).padStart(2, '0');
+        const now = new Date();
+        state.testSession.lastSavedText = `Đã lưu lúc ${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}`;
+        const lbl = document.getElementById('test-saved-status');
+        if (lbl) lbl.textContent = state.testSession.lastSavedText;
+        if (!silent) showToast('Đã lưu nháp bài làm!', 'success');
+      } catch (e) {
+        const lbl = document.getElementById('test-saved-status');
+        if (lbl) lbl.textContent = '⚠ Chưa lưu được';
+        if (!silent) showToast('Không thể lưu nháp: ' + (e.message || e), 'error');
+      }
+    }
+
+    function confirmSubmitTestModal() {
+      const { done, total } = countAnsweredQuestions();
+      const missing = total - done;
+      openModal(`
+        <div class="p-6 space-y-4 text-sm">
+          <h3 class="text-lg font-bold text-slate-900">Xác nhận nộp bài test?</h3>
+          <p class="text-slate-600">
+            Bạn đã trả lời <strong>${done}/${total}</strong> câu hỏi.
+            ${missing > 0 ? `<span class="text-amber-700 font-semibold">Còn ${missing} câu chưa trả lời!</span>` : '<span class="text-emerald-700 font-semibold">Bạn đã hoàn thành tất cả các câu hỏi.</span>'}
+          </p>
+          <p class="text-xs text-slate-500">Sau khi nộp, bạn sẽ không thể chỉnh sửa bài làm này nữa.</p>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-lg border">Quay lại làm tiếp</button>
+            <button type="button" onclick="closeModal();submitOnlineTest(false);" class="px-5 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-semibold">Xác nhận nộp bài</button>
+          </div>
+        </div>`, 'max-w-md');
+    }
+
+    async function submitOnlineTest(isAuto = false) {
+      if (!state.testSession || state.testSession.submitting) return;
+      state.testSession.submitting = true;
+      clearTestTimers();
+      const maBaiLam = state.testSession.data.s_ma_bai_lam;
+      const testTitle = state.testSession.data.s_tieu_de;
+      const answers = state.testSession.answers;
+      try {
+        const { data, error } = await sb.rpc('nop_bai_test', {
+          p_ma_tra_cuu: state.lookupCode.trim(),
+          p_email: state.lookupEmail.trim(),
+          p_ma_bai_lam: maBaiLam,
+          p_tra_loi: answers
+        });
+        if (error) throw error;
+        state.testSession = null;
+        state.publicView = 'lookup';
+        await doLookup();
+        openModal(`
+          <div class="p-6 text-center space-y-4">
+            <div class="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center text-2xl mx-auto">✓</div>
+            <h3 class="text-xl font-bold text-slate-900">${isAuto ? 'Đã tự động nộp bài!' : 'Nộp bài test thành công!'}</h3>
+            <p class="text-sm text-slate-600">Bài test <strong>${esc(testTitle)}</strong> đã được ghi nhận trên hệ thống.</p>
+            <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-1.5 text-sm">
+              <div>Điểm trắc nghiệm: <strong class="text-brand-600 text-lg">${fmtScore(data.f_diem_trac_nghiem)} / ${fmtScore(data.f_diem_toi_da)}</strong></div>
+              ${data.qua_gio ? `<div class="text-xs text-rose-600 font-medium">Bài nộp quá giờ nên hệ thống chấm theo bản nháp lưu gần nhất lúc còn giờ.</div>` : ''}
+              ${data.co_tu_luan
+                ? `<div class="text-xs text-amber-700 font-medium">Bài test có câu tự luận — bộ phận Nhân sự sẽ chấm và cập nhật kết quả cuối cùng tại trang Tra cứu hồ sơ.</div>`
+                : `<div class="pt-1">${statusBadge(data.s_ket_qua)}</div>`}
+            </div>
+            <button onclick="closeModal()" class="px-6 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold">Xem tiến độ hồ sơ</button>
+          </div>`, 'max-w-md');
+      } catch (err) {
+        if (state.testSession) {
+          state.testSession.submitting = false;
+          // [SỬA] Còn giờ thì chạy tiếp đồng hồ; hết giờ thì để ứng viên bấm nộp lại, không gọi liên tục mỗi giây
+          if (state.testSession.remainingSec > 0) startTestCountdown();
+          else if (state.publicView !== 'test') { state.publicView = 'test'; render(); }
+        }
+        showToast('Lỗi nộp bài: ' + (err.message || err) + '. Hãy kiểm tra mạng rồi bấm "Nộp bài" lại.', 'error');
+      }
+    }
+
+    function leaveTestRoom() {
+      saveTestDraft(true);
+      clearTestTimers();
+      state.testSession = null;
+      state.publicView = 'lookup';
+      doLookup();
+    }
+
+    function renderTestRoom() {
+      const ts = state.testSession;
+      const d = ts.data;
+      const qs = d.questions || [];
+      const { done, total } = countAnsweredQuestions();
+      const pct = total ? Math.round((done * 100) / total) : 0;
+      const s = ts.remainingSec;
+      const timerClass = s <= 60
+        ? 'px-3.5 py-1.5 rounded-full font-mono font-bold text-sm bg-rose-600 text-white animate-pulse'
+        : s <= 300
+        ? 'px-3.5 py-1.5 rounded-full font-mono font-bold text-sm bg-amber-100 text-amber-800 border border-amber-300'
+        : 'px-3.5 py-1.5 rounded-full font-mono font-bold text-sm bg-blue-50 text-navy-800 border border-blue-200';
+      const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+
+      return `
+        <div class="min-h-screen bg-surface pb-16">
+          <div class="bg-white border-b border-slate-200 sticky top-0 z-30 shadow-sm">
+            <div class="max-w-4xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div class="min-w-0">
+                <div class="font-bold text-navy-800 text-sm sm:text-base truncate">${esc(d.s_tieu_de)}</div>
+                <div class="text-xs text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                  <span>Ứng viên: <strong>${esc(d.s_ten_uv)}</strong></span>
+                  <span id="test-progress-text">Đã trả lời ${done}/${total} câu</span>
+                  <span id="test-saved-status" class="text-emerald-600">${esc(ts.lastSavedText)}</span>
+                </div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <div id="test-timer-badge" class="${timerClass}">⏱ <span id="test-timer-text">${fmtMMSS(s)}</span></div>
+                <button type="button" onclick="saveTestDraft(false)" class="hidden sm:inline-flex px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-xs font-semibold">Lưu nháp</button>
+                <button type="button" onclick="confirmSubmitTestModal()" class="px-4 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-xs sm:text-sm font-semibold">Nộp bài</button>
+              </div>
+            </div>
+            <div class="h-1 bg-slate-100 w-full"><div id="test-progress-bar" class="h-full bg-brand-600 transition-all" style="width:${pct}%"></div></div>
+          </div>
+
+          <div class="max-w-4xl mx-auto px-4 sm:px-6 py-6 space-y-5">
+            ${d.s_mo_ta ? `<div class="bg-blue-50 border border-blue-200 rounded-xl p-4 text-xs sm:text-sm text-navy-800">${esc(d.s_mo_ta)} · Điểm đạt: <strong>${d.i_diem_dat}%</strong>. Bài làm tự động lưu nháp và tự nộp khi hết giờ.</div>` : ''}
+
+            ${qs.map((q, idx) => {
+              const curVal = ts.answers[q.s_ma_cau_hoi];
+              const opts = Array.isArray(q.a_lua_chon) ? q.a_lua_chon : [];
+              return `
+                <div class="card p-5 sm:p-6 space-y-4">
+                  <div class="flex items-start justify-between gap-3">
+                    <div class="space-y-1">
+                      <div class="flex items-center gap-2">
+                        <span class="px-2.5 py-0.5 rounded-lg bg-navy-800 text-white text-xs font-bold">Câu ${idx + 1}</span>
+                        ${statusBadge(q.s_loai)}
+                        <span class="text-xs font-semibold text-slate-500">${fmtScore(q.f_diem)} điểm</span>
+                      </div>
+                      <h3 class="text-sm sm:text-base font-semibold text-slate-900 leading-relaxed pt-1 whitespace-pre-line">${esc(q.s_noi_dung)}</h3>
+                    </div>
+                  </div>
+
+                  ${q.s_loai === 'Trắc nghiệm' ? `
+                    <div class="space-y-2.5">
+                      ${opts.map((optText, oIdx) => {
+                        const isSel = curVal !== undefined && curVal !== null && curVal !== '' && Number(curVal) === oIdx;
+                        return `
+                          <button type="button" data-qopt="${esc(q.s_ma_cau_hoi)}" data-idx="${oIdx}"
+                                  onclick="selectMcqOption('${esc(q.s_ma_cau_hoi)}', ${oIdx})"
+                                  class="w-full text-left flex items-center gap-3 p-3.5 rounded-xl border-2 transition ${isSel ? 'border-brand-600 bg-blue-50 text-navy-900 font-semibold' : 'border-slate-200 bg-white hover:border-blue-300 text-slate-700'}">
+                            <span class="opt-pill w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${isSel ? 'bg-brand-600 text-white' : 'bg-slate-100 text-slate-600'}">${letters[oIdx] || oIdx + 1}</span>
+                            <span class="text-sm">${esc(optText)}</span>
+                          </button>`;
+                      }).join('')}
+                    </div>
+                  ` : `
+                    <div>
+                      <textarea rows="5" oninput="handleEssayInput('${esc(q.s_ma_cau_hoi)}', this.value)"
+                                placeholder="Nhập câu trả lời của bạn..."
+                                class="w-full border border-slate-300 rounded-xl px-4 py-3 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none">${esc(curVal || '')}</textarea>
+                      <div class="flex justify-between text-[11px] text-slate-400 mt-1">
+                        <span>Câu hỏi tự luận sẽ được bộ phận Nhân sự chấm sau khi bạn nộp bài.</span>
+                        <span id="essay-cnt-${esc(q.s_ma_cau_hoi)}">${String(curVal || '').length} ký tự</span>
+                      </div>
+                    </div>
+                  `}
+                </div>`;
+            }).join('')}
+
+            <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
+              <button type="button" onclick="leaveTestRoom()" class="text-xs font-semibold text-slate-500 hover:text-slate-700 underline">← Lưu & quay lại tra cứu (đồng hồ vẫn chạy)</button>
+              <button type="button" onclick="confirmSubmitTestModal()" class="px-6 py-3 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-bold shadow">Hoàn thành & Nộp bài</button>
+            </div>
+          </div>
+        </div>`;
     }
 
     /* =====================================================================
@@ -1205,31 +1624,19 @@
                   Chưa có tài khoản? <button type="button" onclick="state.authTab='register';render();" class="text-brand-600 font-bold hover:underline">Tạo tài khoản ngay</button>
                 </p>
                 <p class="text-xs text-slate-400 text-center mt-5 leading-relaxed">
-                  Ứng viên nộp và tra cứu hồ sơ không cần tạo tài khoản.
+                  Ứng viên nộp hồ sơ, tra cứu và làm bài test không cần tạo tài khoản.
                 </p>
               ` : `
                 <h2 class="text-2xl font-bold text-slate-900">Tạo tài khoản mới</h2>
                 <p class="text-xs text-slate-500 mt-1 mb-4">Tài khoản đăng ký công khai mặc định có vai trò <strong>Ứng viên</strong> (bảo mật phía máy chủ). Nhân sự nội bộ vui lòng liên hệ Quản trị viên để được nâng quyền.</p>
                 <form onsubmit="handleRegister(event)" class="space-y-3 text-sm">
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label class="block text-xs font-semibold text-slate-700 mb-1">Họ và tên *</label>
-                      <input id="reg-name" required value="${esc(state.regDraft.name)}" oninput="state.regDraft.name=this.value" placeholder="VD: Nguyễn Minh Anh" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" />
-                    </div>
-                    <div>
-                      <label class="block text-xs font-semibold text-slate-700 mb-1">Số điện thoại *</label>
-                      <input id="reg-phone" required value="${esc(state.regDraft.phone)}" oninput="state.regDraft.phone=this.value" placeholder="09xxxxxxxx" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" />
-                    </div>
+                    <div><label class="block text-xs font-semibold text-slate-700 mb-1">Họ và tên *</label><input id="reg-name" required value="${esc(state.regDraft.name)}" oninput="state.regDraft.name=this.value" placeholder="VD: Nguyễn Minh Anh" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" /></div>
+                    <div><label class="block text-xs font-semibold text-slate-700 mb-1">Số điện thoại *</label><input id="reg-phone" required value="${esc(state.regDraft.phone)}" oninput="state.regDraft.phone=this.value" placeholder="09xxxxxxxx" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" /></div>
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label class="block text-xs font-semibold text-slate-700 mb-1">Email *</label>
-                      <input id="reg-email" type="email" required value="${esc(state.regDraft.email)}" oninput="state.regDraft.email=this.value" placeholder="email@gmail.com" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" />
-                    </div>
-                    <div>
-                      <label class="block text-xs font-semibold text-slate-700 mb-1">Tên đăng nhập *</label>
-                      <input id="reg-user" required value="${esc(state.regDraft.user)}" oninput="state.regDraft.user=this.value" placeholder="minhanh" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" />
-                    </div>
+                    <div><label class="block text-xs font-semibold text-slate-700 mb-1">Email *</label><input id="reg-email" type="email" required value="${esc(state.regDraft.email)}" oninput="state.regDraft.email=this.value" placeholder="email@gmail.com" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" /></div>
+                    <div><label class="block text-xs font-semibold text-slate-700 mb-1">Tên đăng nhập *</label><input id="reg-user" required value="${esc(state.regDraft.user)}" oninput="state.regDraft.user=this.value" placeholder="minhanh" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" /></div>
                   </div>
                   <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -1243,10 +1650,7 @@
                         <span id="pwd-lbl" class="text-[11px] font-semibold text-slate-400"></span>
                       </div>
                     </div>
-                    <div>
-                      <label class="block text-xs font-semibold text-slate-700 mb-1">Xác nhận mật khẩu *</label>
-                      <input id="reg-pass2" type="${state.showRegPass?'text':'password'}" required value="${esc(state.regDraft.pass2)}" oninput="state.regDraft.pass2=this.value" placeholder="Nhập lại mật khẩu" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" />
-                    </div>
+                    <div><label class="block text-xs font-semibold text-slate-700 mb-1">Xác nhận mật khẩu *</label><input id="reg-pass2" type="${state.showRegPass?'text':'password'}" required value="${esc(state.regDraft.pass2)}" oninput="state.regDraft.pass2=this.value" placeholder="Nhập lại mật khẩu" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-600 focus:outline-none" /></div>
                   </div>
                   <label class="flex items-start gap-2 text-xs text-slate-600 cursor-pointer pt-1">
                     <input id="reg-agree" type="checkbox" ${state.regDraft.agree?'checked':''} onchange="state.regDraft.agree=this.checked" class="mt-0.5 rounded border-slate-300 text-brand-600" />
@@ -1271,10 +1675,7 @@
             <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button>
           </div>
           <p class="text-xs text-slate-500">Supabase sẽ gửi liên kết đặt lại mật khẩu an toàn tới email của bạn.</p>
-          <div>
-            <label class="block text-xs font-semibold mb-1">Email tài khoản *</label>
-            <input id="fp-email" type="email" required placeholder="tenban@gmail.com" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-          </div>
+          <div><label class="block text-xs font-semibold mb-1">Email tài khoản *</label><input id="fp-email" type="email" required placeholder="tenban@gmail.com" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
           <div class="flex justify-end gap-2 pt-2">
             <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button>
             <button type="submit" class="px-5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg font-semibold">Gửi liên kết đặt lại</button>
@@ -1285,12 +1686,8 @@
     async function handleForgotPass(e) {
       e.preventDefault();
       const email = document.getElementById('fp-email').value.trim();
-      const { error } = await sb.auth.resetPasswordForEmail(email, {
-        redirectTo: window.location.origin + window.location.pathname
-      });
-      if (error) {
-        showToast('Không thể gửi email đặt lại mật khẩu: ' + error.message, 'error'); return;
-      }
+      const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin + window.location.pathname });
+      if (error) { showToast('Không thể gửi email đặt lại mật khẩu: ' + error.message, 'error'); return; }
       closeModal();
       showToast('Đã gửi liên kết đặt lại mật khẩu tới ' + email + '. Vui lòng kiểm tra hộp thư!', 'success');
     }
@@ -1416,6 +1813,7 @@
     }
 
     async function handleSignOut() {
+      clearTestTimers();
       await sb.auth.signOut();
       state.authUser = null;
       state.currentUser = null;
@@ -1436,6 +1834,7 @@
       { id:'requisitions', label:'Yêu cầu tuyển dụng' },
       { id:'jobs', label:'Tin tuyển dụng' },
       { id:'candidates', label:'Hồ sơ ứng viên' },
+      { id:'tests', label:'Bài test' },
       { id:'interviews', label:'Lịch phỏng vấn' },
       { id:'scorecard', label:'Đánh giá' },
       { id:'offers', label:'Offer' },
@@ -1449,6 +1848,7 @@
       requisitions:'Yêu cầu tuyển dụng',
       jobs:'Quản lý tin tuyển dụng',
       candidates:'Hồ sơ ứng viên (Kanban)',
+      tests:'Bài test & Chấm điểm tự luận',
       interviews:'Lịch phỏng vấn',
       scorecard:'Phiếu đánh giá phỏng vấn',
       offers:'Phê duyệt Offer',
@@ -1460,6 +1860,7 @@
     function renderInternalLayout() {
       const u = state.currentUser;
       const overdueCount = db.tblHoSoUngTuyen.filter(isOverdue48h).length;
+      const pendingTestsCount = db.tblBaiLamUngVien.filter(b => b.s_trang_thai === 'Đã nộp').length;
       const visibleNav = NAV_ITEMS.filter(item => canAccessPage(item.id));
       let content = '';
       switch (state.internalPage) {
@@ -1467,6 +1868,7 @@
         case 'requisitions': content = renderRequisitions(); break;
         case 'jobs': content = renderJobs(); break;
         case 'candidates': content = renderCandidatesKanban(); break;
+        case 'tests': content = renderTestsPage(); break;
         case 'interviews': content = renderInterviews(); break;
         case 'scorecard': content = renderScorecard(); break;
         case 'offers': content = renderOffers(); break;
@@ -1485,8 +1887,9 @@
             </div>
             <nav class="flex-1 py-3 overflow-y-auto scrollbar-thin">
               ${visibleNav.map(item => `
-                <button onclick="state.internalPage='${item.id}';state.mobileMenuOpen=false;render();" class="w-full text-left px-5 py-2.5 text-sm font-medium transition ${state.internalPage===item.id ? 'bg-navy-700 text-white border-l-4 border-blue-400 pl-4' : 'text-blue-100 hover:bg-white/10'}">
-                  ${item.label}
+                <button onclick="state.internalPage='${item.id}';state.mobileMenuOpen=false;render();" class="w-full flex items-center justify-between text-left px-5 py-2.5 text-sm font-medium transition ${state.internalPage===item.id ? 'bg-navy-700 text-white border-l-4 border-blue-400 pl-4' : 'text-blue-100 hover:bg-white/10'}">
+                  <span>${item.label}</span>
+                  ${item.id === 'tests' && pendingTestsCount ? `<span class="px-1.5 py-0.5 rounded-full bg-amber-400 text-navy-900 text-[10px] font-bold">${pendingTestsCount}</span>` : ''}
                 </button>`).join('')}
             </nav>
             <div class="p-4 border-t border-white/10 text-xs space-y-2">
@@ -1504,12 +1907,13 @@
               </div>
               <div class="flex items-center gap-3 shrink-0 relative">
                 <button onclick="state.notifOpen=!state.notifOpen;state.userMenuOpen=false;render();" class="relative p-2 rounded-lg hover:bg-slate-100 text-lg" title="Thông báo">
-                  🔔 ${overdueCount ? `<span class="absolute top-1 right-1 w-2 h-2 rounded-full bg-rose-500"></span>` : ''}
+                  🔔 ${overdueCount || pendingTestsCount ? `<span class="absolute top-1 right-1 w-2 h-2 rounded-full bg-rose-500"></span>` : ''}
                 </button>
                 ${state.notifOpen ? `
                   <div class="absolute right-0 top-12 w-80 bg-white rounded-xl shadow-xl border border-slate-200 p-4 z-50 text-xs">
                     <div class="font-bold text-slate-800 mb-2">Thông báo & Outbox (tbl_thong_bao)</div>
                     <div class="space-y-2 max-h-60 overflow-y-auto scrollbar-thin">
+                      ${pendingTestsCount ? `<div class="p-2 rounded-lg bg-amber-50 text-amber-800 font-medium cursor-pointer" onclick="state.notifOpen=false;state.internalPage='tests';state.testsTab='submissions';state.testsFilterStatus='Đã nộp';render();">📝 Có ${pendingTestsCount} bài test chờ chấm tự luận!</div>` : ''}
                       ${overdueCount ? `<div class="p-2 rounded-lg bg-rose-50 text-rose-700 font-medium">⚠ Có ${overdueCount} hồ sơ chờ sàng lọc quá 48 giờ!</div>` : ''}
                       ${db.tblThongBao.length ? db.tblThongBao.slice(0,8).map(t => `<div class="p-2 rounded-lg bg-slate-50 border border-slate-100"><div class="font-semibold text-slate-700">${esc(t.s_kenh_gui)} · ${esc(fmtDateTime(t.d_thoi_gian_gui))}</div><div class="text-slate-600 mt-0.5">${esc(t.s_noi_dung)}</div></div>`).join('') : `<div class="text-slate-400">Chưa có thông báo nào.</div>`}
                     </div>
@@ -1545,7 +1949,7 @@
         </div>`;
     }
 
-    /* ---------- 1. DASHBOARD (DỮ LIỆU THỰC TỪ SUPABASE) ---------- */
+    /* ---------- 1. DASHBOARD ---------- */
     function computeFunnel() {
       const all = db.tblHoSoUngTuyen;
       const total = all.length;
@@ -1580,6 +1984,7 @@
       const pendingReqs = db.tblYeuCauTuyenDung.filter(r => r.s_trang_thai === 'Chờ duyệt').length;
       const overdue = db.tblHoSoUngTuyen.filter(isOverdue48h).length;
       const upcomingPV = db.tblLichPhongVan.filter(l => l.s_trang_thai !== 'Đã hủy').length;
+      const pendingTests = db.tblBaiLamUngVien.filter(b => b.s_trang_thai === 'Đã nộp').length;
       const funnel = computeFunnel();
       const channels = computeChannelStats();
 
@@ -1596,10 +2001,10 @@
               <div class="text-3xl font-bold text-slate-900 mt-2">${totalCVs}</div>
               <div class="text-xs text-emerald-600 font-medium mt-1">${can('hoso','xem') ? 'Trực tiếp từ Database' : 'Giới hạn quyền xem'}</div>
             </div>
-            <div class="card p-5">
-              <div class="text-xs font-medium text-slate-500">Lịch phỏng vấn</div>
+            <div class="card p-5 cursor-pointer hover:border-blue-300" onclick="if(can('hoso','xem')){state.internalPage='tests';state.testsTab='submissions';render();}">
+              <div class="text-xs font-medium text-slate-500">Lịch PV & Bài test</div>
               <div class="text-3xl font-bold text-slate-900 mt-2">${upcomingPV}</div>
-              <div class="text-xs text-brand-600 font-medium mt-1">${db.tblOffer.filter(o=>o.s_trang_thai==='Chờ duyệt').length} Offer chờ duyệt</div>
+              <div class="text-xs text-brand-600 font-medium mt-1">${pendingTests} bài test chờ chấm · ${db.tblOffer.filter(o=>o.s_trang_thai==='Chờ duyệt').length} Offer chờ duyệt</div>
             </div>
             <div class="card p-5 cursor-pointer hover:border-rose-300" onclick="if(can('hoso','xem')){state.internalPage='candidates';state.kanbanOverdueOnly=true;render();}">
               <div class="text-xs font-medium text-slate-500">Hồ sơ chờ quá 48 giờ</div>
@@ -1609,7 +2014,7 @@
           </div>
 
           <div class="grid grid-cols-1 lg:grid-cols-[1.35fr_1fr] gap-5">
-            <div class="card p-5">
+            <div class="card p-5 min-w-0">
               <h3 class="font-bold text-slate-900 mb-4">Số hồ sơ nhận theo tháng (6 tháng gần nhất)</h3>
               <div class="h-60"><canvas id="chart-monthly"></canvas></div>
             </div>
@@ -1670,16 +2075,8 @@
             <form onsubmit="submitRequisition(event)" class="card p-6 space-y-4">
               <h3 class="text-lg font-bold text-slate-900">Lập yêu cầu tuyển dụng mới</h3>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-                <div>
-                  <label class="block text-xs font-semibold text-slate-600 mb-1">Phòng ban *</label>
-                  <select id="req-dept" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
-                    ${db.tblPhongBan.map(p => `<option value="${esc(p.s_ma_pb)}">${esc(p.s_ten_pb)}</option>`).join('')}
-                  </select>
-                </div>
-                <div>
-                  <label class="block text-xs font-semibold text-slate-600 mb-1">Vị trí *</label>
-                  <input id="req-pos" required placeholder="VD: Lập trình viên Frontend" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
-                </div>
+                <div><label class="block text-xs font-semibold text-slate-600 mb-1">Phòng ban *</label><select id="req-dept" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${db.tblPhongBan.map(p => `<option value="${esc(p.s_ma_pb)}">${esc(p.s_ten_pb)}</option>`).join('')}</select></div>
+                <div><label class="block text-xs font-semibold text-slate-600 mb-1">Vị trí *</label><input id="req-pos" required placeholder="VD: Lập trình viên Frontend" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 text-sm">
                 <div><label class="block text-xs font-semibold text-slate-600 mb-1">Số lượng *</label><input id="req-qty" type="number" min="1" value="1" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
@@ -1725,7 +2122,7 @@
                       ${canApprove && r.s_trang_thai === 'Chờ duyệt' ? `
                         <button onclick="approveReq('${esc(r.s_ma_yc)}','Đã duyệt')" class="px-2 py-1 rounded bg-emerald-600 text-white text-xs font-semibold">Duyệt</button>
                         <button onclick="openReturnReqModal('${esc(r.s_ma_yc)}')" class="px-2 py-1 rounded bg-rose-600 text-white text-xs font-semibold">Trả lại</button>` : ''}
-                      ${canEdit && r.s_trang_thai === 'Nháp' ? `<button onclick="approveReq('${esc(r.s_ma_yc)}','Chờ duyệt')" class="px-2 py-1 rounded bg-brand-600 text-white text-xs font-semibold">Gửi duyệt</button>` : ''}
+                      ${canEdit && ['Nháp', 'Trả lại'].includes(r.s_trang_thai) ? `<button onclick="resendReq('${esc(r.s_ma_yc)}')" class="px-2 py-1 rounded bg-brand-600 text-white text-xs font-semibold">${r.s_trang_thai === 'Nháp' ? 'Gửi duyệt' : 'Gửi lại'}</button>` : ''}
                     </div>
                   </div>`).join('') : `<div class="text-sm text-slate-500">Chưa có yêu cầu nào.</div>`}
               </div>
@@ -1740,7 +2137,11 @@
       const qty = parseInt(document.getElementById('req-qty').value, 10) || 1;
       const pb = getDept(maPB);
       const left = pb.i_dinh_muc_nhan_su - pb.i_hien_co;
-      if (qty > left) showToast(`Lưu ý: ${pb.s_ten_pb} chỉ còn ${left} định mức nhân sự!`, 'warning');
+      // [SỬA] Vượt định mức thì không gửi duyệt được, chỉ lưu nháp (UC02 – luồng 2a)
+      if (qty > left && window._reqSubmitMode !== 'Nháp') {
+        showToast(`Vượt định mức: ${pb.s_ten_pb} chỉ còn ${Math.max(0, left)} chỉ tiêu. Hãy giảm số lượng hoặc lưu nháp.`, 'error');
+        return;
+      }
 
       const pos = document.getElementById('req-pos').value.trim();
       const status = window._reqSubmitMode || 'Chờ duyệt';
@@ -1773,6 +2174,15 @@
           <textarea id="ret-note" required rows="3" placeholder="Nhập lý do cần bổ sung..." class="w-full border border-slate-300 rounded-lg px-3 py-2"></textarea>
           <div class="flex justify-end gap-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-rose-600 text-white rounded-lg font-semibold">Xác nhận trả lại</button></div>
         </form>`);
+    }
+
+    async function resendReq(id) {
+      const r = db.tblYeuCauTuyenDung.find(x => x.s_ma_yc === id);
+      if (!r) return;
+      const pb = getDept(r.s_ma_pb);
+      const left = pb.i_dinh_muc_nhan_su - pb.i_hien_co;
+      if (r.i_so_luong > left) { showToast(`Vượt định mức: ${pb.s_ten_pb} chỉ còn ${Math.max(0, left)} chỉ tiêu.`, 'error'); return; }
+      await approveReq(id, 'Chờ duyệt');
     }
 
     async function approveReq(id, st, note = '') {
@@ -1908,8 +2318,19 @@
     }
 
     /* ---------- 4. HỒ SƠ ỨNG VIÊN KANBAN (UC07) ---------- */
+    function renderTestMiniBadge(maHS) {
+      const subs = getSubmissionsOfHS(maHS);
+      if (!subs.length) return '';
+      const latest = subs[0];
+      if (latest.s_trang_thai === 'Chưa làm') return `<span class="inline-block mt-1.5 px-2 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-semibold">📝 Chưa làm test</span>`;
+      if (latest.s_trang_thai === 'Đang làm') return `<span class="inline-block mt-1.5 px-2 py-0.5 rounded bg-purple-100 text-purple-700 text-[10px] font-semibold">⏳ Đang làm test</span>`;
+      if (latest.s_trang_thai === 'Đã nộp') return `<span class="inline-block mt-1.5 px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold">📝 Chờ chấm tự luận</span>`;
+      return `<span class="inline-block mt-1.5 px-2 py-0.5 rounded ${latest.s_ket_qua === 'Đạt' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'} text-[10px] font-semibold">${latest.s_ket_qua === 'Đạt' ? '✓' : '✕'} Test: ${fmtScore(latest.f_tong_diem)}/${fmtScore(latest.f_diem_toi_da)}</span>`;
+    }
+
     function renderCandidatesKanban() {
-      const cols = ['Chờ sàng lọc', 'Đang làm bài test', 'Mời phỏng vấn', 'Chờ duyệt Offer', 'Không đạt'];
+      const cols = ['Chờ sàng lọc', 'Đang làm bài test', 'Mời phỏng vấn', 'Chờ duyệt Offer', 'Không đạt', 'Đã gửi Offer', 'Nhận việc'];
+      const dropCols = ['Chờ sàng lọc', 'Đang làm bài test', 'Mời phỏng vấn', 'Chờ duyệt Offer', 'Không đạt']; // Đã gửi Offer, Nhận việc chỉ đổi từ trang Offer
       const canEdit = can('hoso', 'sua');
       const overdueCount = db.tblHoSoUngTuyen.filter(isOverdue48h).length;
       const filtered = db.tblHoSoUngTuyen.filter(h => {
@@ -1944,14 +2365,15 @@
             </button>
           </div>
 
-          <div class="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-3.5">
+          <div class="grid grid-cols-1 md:grid-cols-[repeat(7,minmax(190px,1fr))] gap-3 md:overflow-x-auto pb-2 scrollbar-thin">
             ${cols.map(col => {
+              const canDrop = canEdit && dropCols.includes(col);
               const items = filtered.filter(h => h.s_trang_thai === col);
               return `
                 <div class="bg-[#edf1f7] rounded-xl p-3 kanban-col flex flex-col gap-2.5"
-                     ondragover="${canEdit ? "event.preventDefault();this.classList.add('drag-over')" : ''}"
+                     ondragover="${canDrop ? "event.preventDefault();this.classList.add('drag-over')" : ''}"
                      ondragleave="this.classList.remove('drag-over')"
-                     ondrop="${canEdit ? `event.preventDefault();this.classList.remove('drag-over');handleKanbanDrop(event,'${col}')` : ''}">
+                     ondrop="${canDrop ? `event.preventDefault();this.classList.remove('drag-over');handleKanbanDrop(event,'${col}')` : ''}">
                   <div class="flex items-center justify-between px-1">
                     ${statusBadge(col)}
                     <span class="text-xs font-bold text-slate-600">${items.length}</span>
@@ -1974,6 +2396,7 @@
                           <span>Match: <strong class="text-brand-600">${h.i_diem_match}%</strong></span>
                           ${over ? `<span class="text-[10px] font-bold text-rose-600">&gt;48h</span>` : `<span class="text-[10px] text-slate-400">${esc(fmtDate(h.d_ngay_nop))}</span>`}
                         </div>
+                        ${renderTestMiniBadge(h.s_ma_hs)}
                       </div>`;
                   }).join('') : `<div class="text-[11px] text-slate-400 text-center py-8 border border-dashed border-slate-300 rounded-xl">Trống</div>`}
                 </div>`;
@@ -1982,27 +2405,59 @@
         </div>`;
     }
 
+    function openRejectModal(maHS) {
+      const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
+      if (!h) return;
+      openModal(`
+        <form onsubmit="submitReject(event,'${esc(maHS)}')" class="p-6 space-y-4 text-sm">
+          <h3 class="text-lg font-bold text-slate-900">Loại hồ sơ của ${esc(getUV(h.s_ma_uv).s_ho_ten)}</h3>
+          <div>
+            <label class="block text-xs font-semibold mb-1">Lý do không đạt *</label>
+            <textarea id="rj-note" required rows="3" placeholder="VD: Chưa đủ kinh nghiệm Java" class="w-full border border-slate-300 rounded-lg px-3 py-2"></textarea>
+            <p class="text-[11px] text-slate-500 mt-1">Lý do chỉ dùng nội bộ, hiện ở Kho ứng viên. Ứng viên không thấy nội dung này.</p>
+          </div>
+          <div class="flex justify-end gap-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-rose-600 text-white rounded-lg font-semibold">Xác nhận không đạt</button></div>
+        </form>`, 'max-w-md');
+      document.getElementById('rj-note').focus();
+    }
+
+    async function submitReject(e, maHS) {
+      e.preventDefault();
+      const lyDo = document.getElementById('rj-note').value.trim();
+      if (!lyDo) { showToast('Vui lòng nhập lý do không đạt.', 'error'); return; }
+      closeModal();
+      await moveCandidateStatus(maHS, 'Không đạt', true, lyDo);
+    }
+
     function handleKanbanDrop(e, newStatus) {
       const maHS = e.dataTransfer.getData('text/plain');
       moveCandidateStatus(maHS, newStatus);
     }
 
-    async function moveCandidateStatus(maHS, newStatus) {
+    async function moveCandidateStatus(maHS, newStatus, skipTestPrompt = false, lyDo = '') {
       if (!can('hoso', 'sua')) { showToast('Bạn không có quyền thay đổi trạng thái hồ sơ.', 'error'); return; }
       const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
       if (!h || h.s_trang_thai === newStatus) return;
+      // [SỬA] Loại hồ sơ phải có lý do (UC07 – luồng 3a)
+      if (newStatus === 'Không đạt' && !lyDo) { openRejectModal(maHS); return; }
       const newHist = [{ t: nowStr(), m: `Chuyển trạng thái sang: ${newStatus} (${state.currentUser.s_ho_ten})` }, ...(Array.isArray(h.a_lich_su) ? h.a_lich_su : [])];
       const patch = { s_trang_thai: newStatus, a_lich_su: newHist };
-      if (newStatus === 'Không đạt') patch.s_ma_kho = 'KHO01';
+      if (newStatus === 'Không đạt') { patch.s_ma_kho = 'KHO01'; patch.s_ly_do_loai = lyDo; }
       const { error } = await sb.from('tbl_ho_so_ung_tuyen').update(patch).eq('s_ma_hs', maHS);
       if (error) { showToast('Lỗi cập nhật trạng thái: ' + error.message, 'error'); return; }
       Object.assign(h, patch);
       await logAction('Chuyển trạng thái', `${getUV(h.s_ma_uv).s_ho_ten} → ${newStatus}`);
       showToast(`Đã chuyển hồ sơ sang "${newStatus}"`, 'success');
       render();
+      // Khi chuyển sang "Đang làm bài test", tự gợi ý giao bài test nếu chưa có
+      if (!skipTestPrompt && newStatus === 'Đang làm bài test' && db.testModuleReady && db.tblBaiTest.some(t => t.b_dang_mo) && !getSubmissionsOfHS(maHS).length) {
+        setTimeout(() => openAssignTestModal(maHS), 150);
+      }
     }
 
-    async function downloadCV(storagePath, fileName) {
+    // [SỬA] Chỉ truyền mã hồ sơ vào nút bấm: tên file do ứng viên đặt có thể chứa mã độc
+    async function downloadCV(maHS) {
+      const { s_storage_path: storagePath, s_tep_dinh_kem: fileName } = getCV(maHS);
       if (!storagePath) { showToast('Hồ sơ này chưa có tệp CV trên Storage.', 'warning'); return; }
       const { data, error } = await sb.storage.from('cv-files').createSignedUrl(storagePath, 300);
       if (error || !data?.signedUrl) {
@@ -2018,6 +2473,7 @@
       const uv = getUV(h.s_ma_uv);
       const cv = getCV(maHS);
       const skills = getSkills(maHS);
+      const subs = getSubmissionsOfHS(maHS);
       const seeSalary = can('luong', 'xem');
       const canEdit = can('hoso', 'sua');
       openModal(`
@@ -2044,17 +2500,45 @@
             <div><span class="text-slate-500">Trình độ:</span> <strong>${esc(cv.s_trinh_do || '—')}</strong></div>
             <div><span class="text-slate-500">Lương mong muốn:</span> <strong>${seeSalary ? esc(h.s_luong_mong_muon || '—') : '*** (Ẩn theo quyền)'}</strong></div>
           </div>
-          ${cv.s_storage_path ? `<button onclick="downloadCV('${esc(cv.s_storage_path)}','${esc(cv.s_tep_dinh_kem)}')" class="w-full py-2 rounded-lg bg-navy-800 hover:bg-navy-700 text-white text-xs font-semibold">📄 Mở / Tải CV gốc (Signed URL bảo mật 5 phút)</button>` : ''}
+          ${cv.s_storage_path ? `<button onclick="downloadCV('${esc(h.s_ma_hs)}')" class="w-full py-2 rounded-lg bg-navy-800 hover:bg-navy-700 text-white text-xs font-semibold">📄 Mở / Tải CV gốc (Signed URL bảo mật 5 phút)</button>` : ''}
           <div>
             <div class="text-xs font-semibold text-slate-600 mb-1.5">Kỹ năng</div>
             <div class="flex flex-wrap gap-1.5">${skills.length ? skills.map(s => `<span class="px-2.5 py-1 rounded-lg bg-blue-50 text-brand-600 text-xs font-semibold">${esc(s)}</span>`).join('') : '<span class="text-xs text-slate-400">Chưa cập nhật</span>'}</div>
           </div>
+
+          <div class="border-t pt-3 space-y-2">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-bold text-slate-700">📝 Bài test trực tuyến (${subs.length})</span>
+              ${canEdit && db.testModuleReady ? `<button onclick="openAssignTestModal('${esc(h.s_ma_hs)}')" class="text-xs font-semibold text-brand-600 hover:underline">+ Giao bài test</button>` : ''}
+            </div>
+            ${!db.testModuleReady ? `<div class="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2">Chạy file SQL <strong>buoc4_bai_test_online.txt</strong> trên Supabase để bật tính năng Bài test.</div>`
+              : subs.length ? subs.map(b => {
+                const t = getTestById(b.s_ma_test);
+                return `
+                  <div class="bg-slate-50 border border-slate-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <div class="font-semibold text-slate-800">${esc(t?.s_tieu_de || b.s_ma_test)}</div>
+                      <div class="text-slate-500 mt-0.5">
+                        ${['Đã nộp','Đã chấm'].includes(b.s_trang_thai) ? `Điểm: <strong>${fmtScore(b.f_tong_diem)}/${fmtScore(b.f_diem_toi_da)}</strong> · ` : ''}
+                        Hạn: ${esc(b.d_han_nop ? fmtDate(b.d_han_nop) : '—')}
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-1.5">
+                      ${statusBadge(b.s_trang_thai)}
+                      ${['Đã nộp','Đã chấm'].includes(b.s_trang_thai) ? statusBadge(b.s_ket_qua) : ''}
+                      ${['Đã nộp','Đã chấm'].includes(b.s_trang_thai) ? `<button onclick="openGradeTestModal('${esc(b.s_ma_bai_lam)}')" class="px-2 py-1 rounded bg-brand-600 text-white font-semibold">${b.s_trang_thai==='Đã nộp'?'Chấm':'Xem'}</button>`
+                        : `<button onclick="copyInviteFromSub('${esc(b.s_ma_bai_lam)}')" class="px-2 py-1 rounded border bg-white hover:bg-slate-100 font-semibold" title="Sao chép lời mời & mã tra cứu">Copy mời</button>`}
+                    </div>
+                  </div>`;
+              }).join('') : `<div class="text-xs text-slate-400">Chưa giao bài test nào.</div>`}
+          </div>
+
           ${canEdit ? `
             <div>
               <div class="text-xs font-semibold text-slate-600 mb-1.5">Chuyển nhanh trạng thái</div>
               <div class="flex flex-wrap gap-2">
                 ${['Chờ sàng lọc','Đang làm bài test','Mời phỏng vấn','Chờ duyệt Offer','Không đạt'].map(st =>
-                  `<button onclick="moveCandidateStatus('${esc(h.s_ma_hs)}','${st}');closeModal();" class="px-3 py-1.5 rounded-lg border text-xs font-semibold ${h.s_trang_thai===st?'bg-brand-600 text-white border-brand-600':'hover:bg-slate-50'}">${st}</button>`
+                  `<button onclick="closeModal();moveCandidateStatus('${esc(h.s_ma_hs)}','${st}');" class="px-3 py-1.5 rounded-lg border text-xs font-semibold ${h.s_trang_thai===st?'bg-brand-600 text-white border-brand-600':'hover:bg-slate-50'}">${st}</button>`
                 ).join('')}
               </div>
             </div>` : ''}
@@ -2065,6 +2549,619 @@
             </ul>
           </div>
         </div>`);
+    }
+
+    function copyInviteFromSub(maBaiLam) {
+      const b = db.tblBaiLamUngVien.find(x => x.s_ma_bai_lam === maBaiLam);
+      if (!b) return;
+      const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === b.s_ma_hs);
+      const uv = getUV(h?.s_ma_uv);
+      const t = getTestById(b.s_ma_test);
+      copyTestInviteMessage(uv.s_ho_ten, h?.s_vi_tri_label || '', t?.s_tieu_de || b.s_ma_test, h?.s_ma_tra_cuu || '', b.d_han_nop);
+    }
+
+    /* ---------- 4B. BÀI TEST ONLINE & CHẤM ĐIỂM TỰ LUẬN (ADMIN / HR / HM) ---------- */
+    function renderTestsPage() {
+      if (!db.testModuleReady) {
+        return `
+          <div class="card p-8 text-center space-y-3 border-amber-300 bg-amber-50/60">
+            <div class="text-3xl">🛠️</div>
+            <h2 class="text-lg font-bold text-slate-900">Chưa khởi tạo bảng Bài test trên Supabase</h2>
+            <p class="text-sm text-slate-600 max-w-xl mx-auto">Vui lòng mở file <strong><code>buoc4_bai_test_online.txt</code></strong>, dán toàn bộ vào <strong>Supabase → SQL Editor</strong> và bấm <strong>Run</strong>, sau đó quay lại nhấn <strong>↻ Đồng bộ dữ liệu</strong>.</p>
+            <button onclick="refreshDataWithToast()" class="px-5 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold">↻ Kiểm tra lại kết nối</button>
+          </div>`;
+      }
+      const pendingCount = db.tblBaiLamUngVien.filter(b => b.s_trang_thai === 'Đã nộp').length;
+      return `
+        <div class="space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+            <div class="flex flex-wrap gap-2">
+              <button onclick="state.testsTab='submissions';render();" class="px-4 py-2 rounded-lg text-sm font-semibold ${state.testsTab==='submissions'?'bg-brand-600 text-white':'bg-white border border-slate-200 text-slate-700'}">
+                Bài làm ứng viên (${db.tblBaiLamUngVien.length})${pendingCount ? ` · <span class="underline">${pendingCount} chờ chấm</span>` : ''}
+              </button>
+              <button onclick="state.testsTab='bank';render();" class="px-4 py-2 rounded-lg text-sm font-semibold ${state.testsTab==='bank'?'bg-brand-600 text-white':'bg-white border border-slate-200 text-slate-700'}">
+                Ngân hàng đề test (${db.tblBaiTest.length})
+              </button>
+            </div>
+            <div class="flex gap-2">
+              ${can('hoso','sua') ? `<button onclick="openAssignTestModal('')" class="px-3.5 py-2 rounded-lg border border-brand-600 text-brand-600 hover:bg-blue-50 text-xs sm:text-sm font-semibold">+ Giao bài test</button>` : ''}
+              ${can('hoso','sua') ? `<button onclick="openCreateTestModal()" class="px-3.5 py-2 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-xs sm:text-sm font-semibold">+ Tạo đề test mới</button>` : ''}
+            </div>
+          </div>
+          ${state.testsTab === 'submissions' ? renderTestSubmissionsTab() : renderTestBankTab()}
+        </div>`;
+    }
+
+    function renderTestSubmissionsTab() {
+      const q = (state.testsFilterSearch || '').toLowerCase();
+      const rows = db.tblBaiLamUngVien.filter(b => {
+        if (state.testsFilterStatus && b.s_trang_thai !== state.testsFilterStatus) return false;
+        const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === b.s_ma_hs);
+        const uv = getUV(h?.s_ma_uv);
+        const t = getTestById(b.s_ma_test);
+        if (q && !`${uv.s_ho_ten} ${t?.s_tieu_de || ''} ${h?.s_vi_tri_label || ''}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      return `
+        <div class="space-y-4">
+          <div class="flex flex-wrap gap-2.5">
+            <input value="${esc(state.testsFilterSearch)}" oninput="state.testsFilterSearch=this.value;render();" placeholder="🔍 Tìm ứng viên, tên đề test..." class="border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm w-64" />
+            <select onchange="state.testsFilterStatus=this.value;render();" class="border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm">
+              <option value="">Trạng thái: Tất cả</option>
+              <option value="Chưa làm" ${state.testsFilterStatus==='Chưa làm'?'selected':''}>Chưa làm</option>
+              <option value="Đang làm" ${state.testsFilterStatus==='Đang làm'?'selected':''}>Đang làm</option>
+              <option value="Đã nộp" ${state.testsFilterStatus==='Đã nộp'?'selected':''}>Đã nộp (Chờ chấm tự luận)</option>
+              <option value="Đã chấm" ${state.testsFilterStatus==='Đã chấm'?'selected':''}>Đã chấm</option>
+            </select>
+          </div>
+          <div class="card overflow-x-auto">
+            ${rows.length ? `
+              <table class="w-full min-w-[820px] text-sm text-left">
+                <thead class="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                  <tr>
+                    <th class="px-4 py-3">Ứng viên</th>
+                    <th class="px-4 py-3">Đề test</th>
+                    <th class="px-4 py-3">Hạn nộp</th>
+                    <th class="px-4 py-3">Trạng thái</th>
+                    <th class="px-4 py-3">Điểm TN / TL / Tổng</th>
+                    <th class="px-4 py-3">Kết quả</th>
+                    <th class="px-4 py-3 text-right">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${rows.map(b => {
+                    const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === b.s_ma_hs);
+                    const uv = getUV(h?.s_ma_uv);
+                    const t = getTestById(b.s_ma_test);
+                    const submitted = ['Đã nộp','Đã chấm'].includes(b.s_trang_thai);
+                    return `
+                      <tr class="hover:bg-slate-50">
+                        <td class="px-4 py-3">
+                          <div class="flex items-center gap-2.5">
+                            ${renderAvatar(uv, 'w-8 h-8 text-[11px]')}
+                            <div>
+                              <div class="font-bold text-slate-900">${esc(uv.s_ho_ten)}</div>
+                              <div class="text-xs text-slate-500">${esc(h?.s_vi_tri_label || b.s_ma_hs)}</div>
+                            </div>
+                          </div>
+                        </td>
+                        <td class="px-4 py-3 text-xs font-medium text-slate-800">${esc(t?.s_tieu_de || b.s_ma_test)}</td>
+                        <td class="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">${esc(b.d_han_nop ? fmtDate(b.d_han_nop) : '—')}</td>
+                        <td class="px-4 py-3">${statusBadge(b.s_trang_thai)}</td>
+                        <td class="px-4 py-3 text-xs whitespace-nowrap">
+                          ${submitted ? `TN: <strong>${fmtScore(b.f_diem_trac_nghiem)}</strong> · TL: <strong>${fmtScore(b.f_diem_tu_luan)}</strong> · Tổng: <strong class="text-brand-600">${fmtScore(b.f_tong_diem)}/${fmtScore(b.f_diem_toi_da)}</strong>` : '<span class="text-slate-400">Chưa nộp</span>'}
+                        </td>
+                        <td class="px-4 py-3">${submitted ? statusBadge(b.s_ket_qua) : '—'}</td>
+                        <td class="px-4 py-3 text-right whitespace-nowrap space-x-2">
+                          ${submitted
+                            ? `<button onclick="openGradeTestModal('${esc(b.s_ma_bai_lam)}')" class="px-2.5 py-1 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold">${b.s_trang_thai==='Đã nộp'?'Chấm tự luận':'Xem bài'}</button>`
+                            : `<button onclick="copyInviteFromSub('${esc(b.s_ma_bai_lam)}')" class="px-2.5 py-1 rounded-lg border bg-white hover:bg-slate-100 text-xs font-semibold">Copy lời mời</button>`}
+                        </td>
+                      </tr>`;
+                  }).join('')}
+                </tbody>
+              </table>
+            ` : `<div class="p-10 text-center text-sm text-slate-500">Chưa có bài làm nào. Kéo thả hồ sơ ứng viên sang cột <strong>Đang làm bài test</strong> trên Kanban hoặc bấm <strong>+ Giao bài test</strong> để bắt đầu!</div>`}
+          </div>
+        </div>`;
+    }
+
+    function renderTestBankTab() {
+      const canEdit = can('hoso', 'sua');
+      return `
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          ${db.tblBaiTest.length ? db.tblBaiTest.map(t => {
+            const qs = getQuestionsOfTest(t.s_ma_test);
+            const mcq = qs.filter(q => q.s_loai === 'Trắc nghiệm').length;
+            const essay = qs.length - mcq;
+            const job = db.tblTinTuyenDung.find(j => j.s_ma_tin === t.s_ma_tin);
+            const totalPts = qs.reduce((s, q) => s + Number(q.f_diem || 0), 0);
+            return `
+              <div class="card p-5 flex flex-col justify-between gap-4">
+                <div class="space-y-2.5">
+                  <div class="flex items-start justify-between gap-2">
+                    <h3 class="font-bold text-navy-800">${esc(t.s_tieu_de)}</h3>
+                    ${statusBadge(t.b_dang_mo ? 'Đang mở' : 'Đã đóng')}
+                  </div>
+                  <p class="text-xs text-slate-500">${esc(t.s_mo_ta || 'Chưa có mô tả.')}</p>
+                  <div class="flex flex-wrap gap-1.5 text-[11px]">
+                    <span class="px-2 py-0.5 rounded bg-blue-50 text-brand-600 font-semibold">⏱ ${t.i_thoi_gian_phut} phút</span>
+                    <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-semibold">Đạt: ≥${t.i_diem_dat}%</span>
+                    <span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">${mcq} TN · ${essay} TL (${fmtScore(totalPts)}đ)</span>
+                  </div>
+                  <div class="text-xs text-slate-500">Vị trí gắn: <strong class="text-slate-700">${esc(job?.s_tieu_de || 'Dùng chung nhiều vị trí')}</strong></div>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 text-xs">
+                  <button onclick="openManageQuestionsModal('${esc(t.s_ma_test)}')" class="px-3 py-1.5 rounded-lg bg-navy-800 hover:bg-navy-700 text-white font-semibold">Quản lý câu hỏi (${qs.length})</button>
+                  ${canEdit ? `
+                    <div class="flex items-center gap-2">
+                      <button onclick="toggleTestActive('${esc(t.s_ma_test)}')" class="font-semibold text-brand-600 hover:underline">${t.b_dang_mo ? 'Đóng đề' : 'Mở đề'}</button>
+                      <button onclick="openConfirmDeleteTestModal('${esc(t.s_ma_test)}')" class="font-semibold text-rose-600 hover:underline">Xóa</button>
+                    </div>` : ''}
+                </div>
+              </div>`;
+          }).join('') : `<div class="col-span-full card p-10 text-center text-sm text-slate-500">Chưa có đề test nào. Bấm <strong>+ Tạo đề test mới</strong> để tạo bộ câu hỏi!</div>`}
+        </div>`;
+    }
+
+    function openCreateTestModal() {
+      openModal(`
+        <form onsubmit="createTest(event)" class="p-6 space-y-4 text-sm">
+          <div class="flex justify-between items-center">
+            <h3 class="text-lg font-bold text-slate-900">Tạo đề test mới</h3>
+            <button type="button" onclick="closeModal()" class="text-slate-400 text-xl font-bold">&times;</button>
+          </div>
+          <div><label class="block text-xs font-semibold mb-1">Tên bài test *</label><input id="ct-title" required placeholder="VD: Kiểm tra kiến thức ReactJS & TypeScript" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+          <div>
+            <label class="block text-xs font-semibold mb-1">Gắn với tin tuyển dụng (tùy chọn)</label>
+            <select id="ct-tin" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
+              <option value="">-- Dùng chung nhiều vị trí --</option>
+              ${db.tblTinTuyenDung.map(j => `<option value="${esc(j.s_ma_tin)}">${esc(j.s_tieu_de)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div><label class="block text-xs font-semibold mb-1">Thời gian (phút) *</label><input id="ct-min" type="number" min="1" max="240" required value="20" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+            <div><label class="block text-xs font-semibold mb-1">Mức đạt (%) *</label><input id="ct-pass" type="number" min="0" max="100" required value="60" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+          </div>
+          <div><label class="block text-xs font-semibold mb-1">Mô tả / Hướng dẫn</label><textarea id="ct-desc" rows="2" placeholder="Hướng dẫn cho ứng viên trước khi làm bài..." class="w-full border border-slate-300 rounded-lg px-3 py-2"></textarea></div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button>
+            <button type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold">Tạo đề & Thêm câu hỏi</button>
+          </div>
+        </form>`);
+    }
+
+    async function createTest(e) {
+      e.preventDefault();
+      const row = {
+        s_ma_test: uid('TEST'),
+        s_tieu_de: document.getElementById('ct-title').value.trim(),
+        s_ma_tin: document.getElementById('ct-tin').value || null,
+        i_thoi_gian_phut: Math.max(1, parseInt(document.getElementById('ct-min').value, 10) || 20),
+        i_diem_dat: Math.min(100, Math.max(0, parseInt(document.getElementById('ct-pass').value, 10) || 60)),
+        s_mo_ta: document.getElementById('ct-desc').value.trim(),
+        b_dang_mo: true,
+        s_nguoi_tao: state.currentUser.s_ma_nd
+      };
+      const { data, error } = await sb.from('tbl_bai_test').insert(row).select().single();
+      if (error) { showToast('Lỗi tạo đề test: ' + error.message, 'error'); return; }
+      db.tblBaiTest.unshift(data);
+      await logAction('Tạo đề test', data.s_tieu_de);
+      showToast('Đã tạo đề test! Hãy thêm câu hỏi ngay bên dưới.', 'success');
+      state.testsTab = 'bank';
+      render();
+      openManageQuestionsModal(data.s_ma_test);
+    }
+
+    async function toggleTestActive(maTest) {
+      const t = getTestById(maTest);
+      if (!t) return;
+      const next = !t.b_dang_mo;
+      const { error } = await sb.from('tbl_bai_test').update({ b_dang_mo: next }).eq('s_ma_test', maTest);
+      if (error) { showToast('Lỗi cập nhật đề: ' + error.message, 'error'); return; }
+      t.b_dang_mo = next;
+      showToast(next ? 'Đã mở đề test!' : 'Đã đóng đề test!', 'success');
+      render();
+    }
+
+    function openConfirmDeleteTestModal(maTest) {
+      const t = getTestById(maTest);
+      if (!t) return;
+      openModal(`
+        <div class="p-6 space-y-4 text-sm">
+          <h3 class="text-lg font-bold text-slate-900">Xác nhận xóa đề test?</h3>
+          <p class="text-slate-600">Xóa đề <strong>${esc(t.s_tieu_de)}</strong> sẽ xóa toàn bộ câu hỏi và bài làm liên quan. Thao tác này không thể hoàn tác.</p>
+          <div class="flex justify-end gap-2">
+            <button onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button>
+            <button onclick="deleteTest('${esc(maTest)}')" class="px-5 py-2 bg-rose-600 text-white rounded-lg font-semibold">Xác nhận xóa</button>
+          </div>
+        </div>`, 'max-w-md');
+    }
+
+    async function deleteTest(maTest) {
+      const { error } = await sb.from('tbl_bai_test').delete().eq('s_ma_test', maTest);
+      if (error) { showToast('Lỗi xóa đề: ' + error.message, 'error'); return; }
+      db.tblBaiTest = db.tblBaiTest.filter(x => x.s_ma_test !== maTest);
+      db.tblCauHoiTest = db.tblCauHoiTest.filter(x => x.s_ma_test !== maTest);
+      db.tblBaiLamUngVien = db.tblBaiLamUngVien.filter(x => x.s_ma_test !== maTest);
+      await logAction('Xóa đề test', maTest);
+      closeModal();
+      showToast('Đã xóa đề test.', 'success');
+      render();
+    }
+
+    function openManageQuestionsModal(maTest) {
+      const t = getTestById(maTest);
+      if (!t) return;
+      const qs = getQuestionsOfTest(maTest);
+      const canEdit = can('hoso', 'sua');
+      const letters = ['A', 'B', 'C', 'D'];
+      openModal(`
+        <div class="p-6 space-y-5 text-sm">
+          <div class="flex justify-between items-start gap-2">
+            <div>
+              <h3 class="text-lg font-bold text-navy-800">Câu hỏi: ${esc(t.s_tieu_de)}</h3>
+              <p class="text-xs text-slate-500">⏱ ${t.i_thoi_gian_phut} phút · Đạt ≥ ${t.i_diem_dat}% · Hiện có ${qs.length} câu hỏi</p>
+            </div>
+            <button onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button>
+          </div>
+
+          <div class="space-y-2.5 max-h-72 overflow-y-auto scrollbar-thin pr-1">
+            ${qs.length ? qs.map((q, idx) => {
+              const opts = Array.isArray(q.a_lua_chon) ? q.a_lua_chon : [];
+              return `
+                <div class="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="font-bold text-navy-800 text-xs">Câu ${idx + 1}</span>
+                      ${statusBadge(q.s_loai)}
+                      <span class="text-xs text-slate-500">${fmtScore(q.f_diem)}đ</span>
+                    </div>
+                    ${canEdit ? `<button onclick="deleteQuestion('${esc(q.s_ma_cau_hoi)}','${esc(maTest)}')" class="text-xs font-semibold text-rose-600 hover:underline">Xóa</button>` : ''}
+                  </div>
+                  <div class="text-slate-800 font-medium whitespace-pre-line">${esc(q.s_noi_dung)}</div>
+                  ${q.s_loai === 'Trắc nghiệm' ? `
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-1 text-xs pt-1">
+                      ${opts.map((o, i) => `<div class="px-2 py-1 rounded ${i === Number(q.i_dap_an_dung) ? 'bg-emerald-100 text-emerald-800 font-bold' : 'bg-white text-slate-600 border border-slate-200'}">${letters[i] || i + 1}. ${esc(o)} ${i === Number(q.i_dap_an_dung) ? '✓' : ''}</div>`).join('')}
+                    </div>` : ''}
+                </div>`;
+            }).join('') : `<div class="text-center text-slate-400 text-xs py-6 border border-dashed rounded-xl">Chưa có câu hỏi nào. Hãy thêm câu hỏi bên dưới!</div>`}
+          </div>
+
+          ${canEdit ? `
+            <form onsubmit="addQuestion(event,'${esc(maTest)}')" class="border-t pt-4 space-y-3">
+              <div class="font-bold text-slate-800">+ Thêm câu hỏi mới</div>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold mb-1">Loại câu hỏi</label>
+                  <select id="aq-type" onchange="document.getElementById('aq-mcq-box').classList.toggle('hidden', this.value!=='Trắc nghiệm')" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white text-xs">
+                    <option value="Trắc nghiệm">Trắc nghiệm (Tự chấm)</option>
+                    <option value="Tự luận">Tự luận (HR chấm)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold mb-1">Điểm số</label>
+                  <input id="aq-pts" type="number" step="0.5" min="0.5" value="2" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold mb-1">Thứ tự</label>
+                  <input id="aq-ord" type="number" min="1" value="${qs.length + 1}" class="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs" />
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold mb-1">Nội dung câu hỏi *</label>
+                <textarea id="aq-text" required rows="2" placeholder="Nhập nội dung câu hỏi..." class="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs"></textarea>
+              </div>
+              <div id="aq-mcq-box" class="space-y-2 bg-blue-50/50 border border-blue-100 rounded-xl p-3">
+                <div class="text-[11px] font-semibold text-navy-800">Nhập các lựa chọn và chọn 1 đáp án đúng:</div>
+                ${[0,1,2,3].map(i => `
+                  <div class="flex items-center gap-2">
+                    <input type="radio" name="aq-correct" value="${i}" ${i===0?'checked':''} class="accent-emerald-600" title="Đáp án đúng" />
+                    <span class="w-5 text-xs font-bold text-slate-600">${letters[i]}.</span>
+                    <input id="aq-opt-${i}" placeholder="Đáp án ${letters[i]}" class="flex-1 border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs bg-white" />
+                  </div>`).join('')}
+              </div>
+              <div class="flex justify-end gap-2">
+                <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg text-xs">Đóng</button>
+                <button type="submit" class="px-5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-xs font-semibold">Lưu câu hỏi</button>
+              </div>
+            </form>
+          ` : `<div class="flex justify-end"><button onclick="closeModal()" class="px-4 py-2 border rounded-lg text-xs">Đóng</button></div>`}
+        </div>`, 'max-w-2xl');
+    }
+
+    async function addQuestion(e, maTest) {
+      e.preventDefault();
+      const type = document.getElementById('aq-type').value;
+      const content = document.getElementById('aq-text').value.trim();
+      const pts = parseFloat(document.getElementById('aq-pts').value) || 1;
+      const ord = parseInt(document.getElementById('aq-ord').value, 10) || 1;
+      let opts = [];
+      let correct = null;
+      if (type === 'Trắc nghiệm') {
+        const rawOpts = [0,1,2,3].map(i => document.getElementById(`aq-opt-${i}`).value.trim());
+        const radioVal = parseInt(document.querySelector('input[name="aq-correct"]:checked')?.value || '0', 10);
+        if (!rawOpts[0] || !rawOpts[1]) {
+          showToast('Câu trắc nghiệm cần nhập ít nhất 2 lựa chọn (A và B).', 'error'); return;
+        }
+        // Giữ chỉ những lựa chọn có nhập chữ & ánh xạ lại index đáp án đúng
+        let mappedCorrect = -1;
+        rawOpts.forEach((txt, idx) => {
+          if (txt) {
+            if (idx === radioVal) mappedCorrect = opts.length;
+            opts.push(txt);
+          }
+        });
+        if (mappedCorrect < 0) {
+          showToast('Đáp án đúng đang trỏ vào ô trống, vui lòng chọn lại.', 'error'); return;
+        }
+        correct = mappedCorrect;
+      }
+      const row = {
+        s_ma_cau_hoi: uid('CH'),
+        s_ma_test: maTest,
+        i_thu_tu: ord,
+        s_loai: type,
+        s_noi_dung: content,
+        a_lua_chon: opts,
+        i_dap_an_dung: correct,
+        f_diem: pts
+      };
+      const { data, error } = await sb.from('tbl_cau_hoi_test').insert(row).select().single();
+      if (error) { showToast('Lỗi thêm câu hỏi: ' + error.message, 'error'); return; }
+      db.tblCauHoiTest.push(data);
+      showToast('Đã thêm câu hỏi!', 'success');
+      render();
+      openManageQuestionsModal(maTest);
+    }
+
+    async function deleteQuestion(maCH, maTest) {
+      const { error } = await sb.from('tbl_cau_hoi_test').delete().eq('s_ma_cau_hoi', maCH);
+      if (error) { showToast('Lỗi xóa câu hỏi: ' + error.message, 'error'); return; }
+      db.tblCauHoiTest = db.tblCauHoiTest.filter(q => q.s_ma_cau_hoi !== maCH);
+      showToast('Đã xóa câu hỏi.', 'info');
+      render();
+      openManageQuestionsModal(maTest);
+    }
+
+    function openAssignTestModal(preselectMaHS = '') {
+      const openTests = db.tblBaiTest.filter(t => t.b_dang_mo);
+      if (!openTests.length) { showToast('Chưa có đề test nào đang mở. Hãy tạo đề ở mục Bài test.', 'warning'); return; }
+      const cands = db.tblHoSoUngTuyen.filter(h => !['Không đạt','Blacklist'].includes(h.s_trang_thai));
+      if (!cands.length) { showToast('Chưa có hồ sơ ứng viên nào để giao bài test.', 'warning'); return; }
+      const selHS = cands.find(h => h.s_ma_hs === preselectMaHS) || cands[0];
+      const matchedTest = openTests.find(t => t.s_ma_tin && t.s_ma_tin === selHS.s_ma_tin) || openTests[0];
+      openModal(`
+        <form onsubmit="assignTestSubmit(event)" class="p-6 space-y-4 text-sm">
+          <div class="flex justify-between items-center">
+            <h3 class="text-lg font-bold text-slate-900">Giao bài test trực tuyến</h3>
+            <button type="button" onclick="closeModal()" class="text-slate-400 text-xl font-bold">&times;</button>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold mb-1">Ứng viên *</label>
+            <select id="at-hs" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
+              ${cands.map(h => `<option value="${esc(h.s_ma_hs)}" ${h.s_ma_hs===selHS.s_ma_hs?'selected':''}>${esc(getUV(h.s_ma_uv).s_ho_ten)} — ${esc(h.s_vi_tri_label)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold mb-1">Đề bài test *</label>
+            <select id="at-test" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
+              ${openTests.map(t => `<option value="${esc(t.s_ma_test)}" ${t.s_ma_test===matchedTest.s_ma_test?'selected':''}>${esc(t.s_tieu_de)} (${t.i_thoi_gian_phut} phút · ${getQuestionsOfTest(t.s_ma_test).length} câu)</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold mb-1">Hạn hoàn thành</label>
+            <input id="at-dl" type="date" value="${defaultDeadlineISO(3)}" class="w-full border border-slate-300 rounded-lg px-3 py-2" />
+          </div>
+          <p class="text-[11px] text-slate-500 bg-slate-50 border rounded-lg p-2.5">Sau khi giao, ứng viên chỉ cần vào trang <strong>Tra cứu hồ sơ</strong> và nhập mã tra cứu 12 ký tự + email để làm bài trực tiếp.</p>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Bỏ qua</button>
+            <button type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold">Giao bài test</button>
+          </div>
+        </form>`);
+    }
+
+    async function assignTestSubmit(e) {
+      e.preventDefault();
+      const maHS = document.getElementById('at-hs').value;
+      const maTest = document.getElementById('at-test').value;
+      const dlDate = document.getElementById('at-dl').value;
+      const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
+      const uv = getUV(h?.s_ma_uv);
+      const t = getTestById(maTest);
+      if (db.tblBaiLamUngVien.some(b => b.s_ma_hs === maHS && b.s_ma_test === maTest)) {
+        showToast('Ứng viên này đã được giao bài test này rồi.', 'warning'); return;
+      }
+      const totalPts = getQuestionsOfTest(maTest).reduce((s, q) => s + Number(q.f_diem || 0), 0);
+      const row = {
+        s_ma_bai_lam: uid('BL'),
+        s_ma_hs: maHS,
+        s_ma_test: maTest,
+        s_trang_thai: 'Chưa làm',
+        d_han_nop: dlDate ? `${dlDate}T23:59:59+07:00` : null,
+        f_diem_toi_da: totalPts,
+        s_ket_qua: 'Chờ chấm'
+      };
+      const { data, error } = await sb.from('tbl_bai_lam_ung_vien').insert(row).select().single();
+      if (error) { showToast('Lỗi giao bài test: ' + error.message, 'error'); return; }
+      db.tblBaiLamUngVien.unshift(data);
+      if (h && h.s_trang_thai === 'Chờ sàng lọc' && can('hoso', 'sua')) {
+        await moveCandidateStatus(maHS, 'Đang làm bài test', true);
+      }
+      await logAction('Giao bài test', `${uv.s_ho_ten} — ${t?.s_tieu_de || maTest}`);
+      render();
+      openModal(`
+        <div class="p-6 text-center space-y-4">
+          <div class="w-12 h-12 rounded-full bg-emerald-100 text-emerald-600 flex items-center justify-center text-2xl mx-auto">✓</div>
+          <h3 class="text-lg font-bold text-slate-900">Đã giao bài test thành công!</h3>
+          <p class="text-sm text-slate-600">Ứng viên <strong>${esc(uv.s_ho_ten)}</strong> đã có thể làm bài <strong>${esc(t?.s_tieu_de || '')}</strong> tại trang Tra cứu hồ sơ.</p>
+          <div class="bg-slate-50 border rounded-xl p-3 text-xs space-y-1">
+            <div>Mã tra cứu bảo mật: <strong class="font-mono text-brand-600 text-sm">${esc(h?.s_ma_tra_cuu || '—')}</strong></div>
+            <div>Hạn hoàn thành: <strong>${esc(data.d_han_nop ? fmtDate(data.d_han_nop) : 'Không giới hạn')}</strong></div>
+          </div>
+          <div class="flex flex-wrap justify-center gap-2">
+            <button onclick="copyInviteFromSub('${esc(data.s_ma_bai_lam)}')" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-xs font-semibold">📋 Copy lời mời gửi ứng viên</button>
+            <button onclick="closeModal()" class="px-4 py-2 rounded-lg border text-xs font-semibold">Đóng</button>
+          </div>
+        </div>`, 'max-w-md');
+    }
+
+    function openGradeTestModal(maBaiLam) {
+      const b = db.tblBaiLamUngVien.find(x => x.s_ma_bai_lam === maBaiLam);
+      if (!b) return;
+      const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === b.s_ma_hs);
+      const uv = getUV(h?.s_ma_uv);
+      const t = getTestById(b.s_ma_test);
+      const qs = getQuestionsOfTest(b.s_ma_test);
+      const ans = b.a_tra_loi || {};
+      const detailPts = b.a_diem_chi_tiet || {};
+      const canGrade = can('hoso', 'sua') || can('diem', 'sua');
+      const letters = ['A', 'B', 'C', 'D', 'E', 'F'];
+      const mcqTotal = Number(b.f_diem_trac_nghiem || 0);
+      const maxTotal = Number(b.f_diem_toi_da || qs.reduce((s, q) => s + Number(q.f_diem || 0), 0));
+
+      openModal(`
+        <form onsubmit="saveTestGrade(event,'${esc(b.s_ma_bai_lam)}')" class="p-6 space-y-5 text-sm">
+          <div class="flex justify-between items-start gap-2">
+            <div>
+              <h3 class="text-lg font-bold text-navy-800">Bài làm: ${esc(uv.s_ho_ten)}</h3>
+              <p class="text-xs text-slate-500">${esc(t?.s_tieu_de || b.s_ma_test)} · Nộp lúc: ${esc(fmtDateTime(b.d_nop_bai))}</p>
+            </div>
+            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button>
+          </div>
+
+          <div class="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>Trắc nghiệm (tự chấm): <strong class="text-navy-800">${fmtScore(mcqTotal)}đ</strong></span>
+            <span>Tự luận: <strong id="gr-essay-sum">${fmtScore(b.f_diem_tu_luan)}đ</strong></span>
+            <span>Tổng điểm: <strong id="gr-grand-sum" class="text-brand-600 text-sm">${fmtScore(b.f_tong_diem)} / ${fmtScore(maxTotal)}</strong> (Đạt ≥ ${t?.i_diem_dat ?? 60}%)</span>
+          </div>
+
+          <div class="space-y-3 max-h-[45vh] overflow-y-auto scrollbar-thin pr-1">
+            ${qs.map((q, idx) => {
+              const userAns = ans[q.s_ma_cau_hoi];
+              const opts = Array.isArray(q.a_lua_chon) ? q.a_lua_chon : [];
+              if (q.s_loai === 'Trắc nghiệm') {
+                const answered = userAns !== undefined && userAns !== null && userAns !== '';
+                const isOk = answered && Number(userAns) === Number(q.i_dap_an_dung);
+                return `
+                  <div class="rounded-xl border ${isOk ? 'border-emerald-200 bg-emerald-50/40' : 'border-rose-200 bg-rose-50/30'} p-3.5 space-y-1.5 text-xs">
+                    <div class="flex justify-between font-semibold">
+                      <span>Câu ${idx + 1} (Trắc nghiệm · ${fmtScore(q.f_diem)}đ)</span>
+                      <span class="${isOk ? 'text-emerald-700' : 'text-rose-600'}">${isOk ? `✓ Đúng (+${fmtScore(q.f_diem)}đ)` : '✕ Sai (0đ)'}</span>
+                    </div>
+                    <div class="text-slate-800 font-medium">${esc(q.s_noi_dung)}</div>
+                    <div class="text-slate-600">Ứng viên chọn: <strong>${answered ? `${letters[Number(userAns)] || ''}. ${esc(opts[Number(userAns)] || userAns)}` : 'Bỏ trống'}</strong></div>
+                    ${!isOk ? `<div class="text-emerald-700">Đáp án đúng: <strong>${letters[Number(q.i_dap_an_dung)] || ''}. ${esc(opts[Number(q.i_dap_an_dung)] || '')}</strong></div>` : ''}
+                  </div>`;
+              }
+              const savedPt = detailPts[q.s_ma_cau_hoi] ?? (b.s_trang_thai === 'Đã chấm' ? b.f_diem_tu_luan : '');
+              return `
+                <div class="rounded-xl border border-indigo-200 bg-indigo-50/30 p-3.5 space-y-2 text-xs">
+                  <div class="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                    <span>Câu ${idx + 1} (Tự luận · tối đa ${fmtScore(q.f_diem)}đ)</span>
+                    <div class="flex items-center gap-1.5">
+                      <label>Chấm điểm:</label>
+                      <input type="number" step="0.5" min="0" max="${q.f_diem}" ${!canGrade?'disabled':''}
+                             data-essay-qid="${esc(q.s_ma_cau_hoi)}" value="${esc(savedPt)}"
+                             oninput="recalcGradeTotals(${mcqTotal}, ${maxTotal}, ${t?.i_diem_dat ?? 60})"
+                             class="w-20 border border-slate-300 bg-white rounded-lg px-2 py-1 font-bold text-right" />
+                      <span>/ ${fmtScore(q.f_diem)}đ</span>
+                    </div>
+                  </div>
+                  <div class="text-slate-800 font-medium">${esc(q.s_noi_dung)}</div>
+                  <div class="bg-white border border-slate-200 rounded-lg p-3 whitespace-pre-line text-slate-700 leading-relaxed">${userAns ? esc(userAns) : '<em class="text-slate-400">Ứng viên bỏ trống câu này.</em>'}</div>
+                </div>`;
+            }).join('')}
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-[1fr_180px] gap-3 border-t pt-3">
+            <div>
+              <label class="block text-xs font-semibold mb-1">Nhận xét gửi ứng viên / lưu hồ sơ</label>
+              <textarea id="gr-note" ${!canGrade?'disabled':''} rows="2" placeholder="Nhận xét năng lực qua bài test..." class="w-full border border-slate-300 rounded-lg px-3 py-2 text-xs">${esc(b.s_nhan_xet_hr || '')}</textarea>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold mb-1">Kết luận</label>
+              <select id="gr-result" ${!canGrade?'disabled':''} class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white text-xs font-semibold">
+                <option value="Đạt" ${b.s_ket_qua==='Đạt'?'selected':''}>Đạt</option>
+                <option value="Không đạt" ${b.s_ket_qua==='Không đạt'?'selected':''}>Không đạt</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap justify-between items-center gap-2 pt-1">
+            <div class="flex gap-2">
+              ${can('hoso','sua') && h && h.s_trang_thai === 'Đang làm bài test' ? `
+                <button type="button" onclick="closeModal();moveCandidateStatus('${esc(h.s_ma_hs)}','Mời phỏng vấn');" class="px-3 py-2 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-semibold">→ Mời phỏng vấn</button>
+              ` : ''}
+            </div>
+            <div class="flex gap-2">
+              <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg text-xs">Đóng</button>
+              ${canGrade ? `<button type="submit" class="px-5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg text-xs font-semibold">Lưu điểm & Kết luận</button>` : ''}
+            </div>
+          </div>
+        </form>`, 'max-w-2xl');
+      // [SỬA] Bài chưa chấm: kết luận gợi ý theo điểm thật, không mặc định "Đạt"
+      if (b.s_trang_thai === 'Đã nộp') recalcGradeTotals(mcqTotal, maxTotal, t?.i_diem_dat ?? 60);
+    }
+
+    function recalcGradeTotals(mcqTotal, maxTotal, passPct) {
+      let essaySum = 0;
+      document.querySelectorAll('[data-essay-qid]').forEach(inp => {
+        const v = parseFloat(inp.value);
+        if (!isNaN(v)) essaySum += Math.min(parseFloat(inp.max) || 0, Math.max(0, v));
+      });
+      const grand = mcqTotal + essaySum;
+      const eEl = document.getElementById('gr-essay-sum');
+      const gEl = document.getElementById('gr-grand-sum');
+      const resSel = document.getElementById('gr-result');
+      if (eEl) eEl.textContent = `${fmtScore(essaySum)}đ`;
+      if (gEl) gEl.textContent = `${fmtScore(grand)} / ${fmtScore(maxTotal)}`;
+      if (resSel && maxTotal > 0) {
+        resSel.value = ((grand * 100) / maxTotal) >= passPct ? 'Đạt' : 'Không đạt';
+      }
+    }
+
+    async function saveTestGrade(e, maBaiLam) {
+      e.preventDefault();
+      const b = db.tblBaiLamUngVien.find(x => x.s_ma_bai_lam === maBaiLam);
+      if (!b) return;
+      let essaySum = 0;
+      const detail = {};
+      document.querySelectorAll('[data-essay-qid]').forEach(inp => {
+        const qid = inp.getAttribute('data-essay-qid');
+        const max = parseFloat(inp.max) || 0;
+        const val = Math.min(max, Math.max(0, parseFloat(inp.value) || 0));
+        detail[qid] = val;
+        essaySum += val;
+      });
+      const mcq = Number(b.f_diem_trac_nghiem || 0);
+      const grand = mcq + essaySum;
+      const result = document.getElementById('gr-result').value;
+      const note = document.getElementById('gr-note').value.trim();
+
+      const patch = {
+        a_diem_chi_tiet: detail,
+        f_diem_tu_luan: essaySum,
+        f_tong_diem: grand,
+        s_ket_qua: result,
+        s_nhan_xet_hr: note,
+        s_trang_thai: 'Đã chấm',
+        s_nguoi_cham: state.currentUser.s_ma_nd
+      };
+      const { error } = await sb.from('tbl_bai_lam_ung_vien').update(patch).eq('s_ma_bai_lam', maBaiLam);
+      if (error) { showToast('Lỗi lưu điểm: ' + error.message, 'error'); return; }
+      Object.assign(b, patch);
+      const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === b.s_ma_hs);
+      const t = getTestById(b.s_ma_test);
+      if (h) {
+        const newHist = [{ t: nowStr(), m: `Hoàn tất chấm bài test "${t?.s_tieu_de || ''}": ${fmtScore(grand)}/${fmtScore(b.f_diem_toi_da)} (${result})` }, ...(Array.isArray(h.a_lich_su) ? h.a_lich_su : [])];
+        await sb.from('tbl_ho_so_ung_tuyen').update({ a_lich_su: newHist }).eq('s_ma_hs', h.s_ma_hs);
+        h.a_lich_su = newHist;
+      }
+      await logAction('Chấm bài test', `${getUV(h?.s_ma_uv).s_ho_ten} · ${fmtScore(grand)}/${fmtScore(b.f_diem_toi_da)} (${result})`);
+      closeModal();
+      showToast(`Đã lưu điểm & kết luận (${result})!`, 'success');
+      render();
     }
 
     /* ---------- 5. LỊCH PHỎNG VẤN (UC08) ---------- */
@@ -2124,12 +3221,7 @@
             <h3 class="text-lg font-bold text-slate-900">Lên lịch phỏng vấn (UC08)</h3>
             <button type="button" onclick="closeModal()" class="text-slate-400 text-xl font-bold">&times;</button>
           </div>
-          <div>
-            <label class="block text-xs font-semibold mb-1">Ứng viên *</label>
-            <select id="iv-hs" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
-              ${cands.map(h => `<option value="${esc(h.s_ma_hs)}">${esc(getUV(h.s_ma_uv).s_ho_ten)} — ${esc(h.s_vi_tri_label)}</option>`).join('')}
-            </select>
-          </div>
+          <div><label class="block text-xs font-semibold mb-1">Ứng viên *</label><select id="iv-hs" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${cands.map(h => `<option value="${esc(h.s_ma_hs)}">${esc(getUV(h.s_ma_uv).s_ho_ten)} — ${esc(h.s_vi_tri_label)}</option>`).join('')}</select></div>
           <div class="grid grid-cols-2 gap-3">
             <div><label class="block text-xs font-semibold mb-1">Ngày *</label><input id="iv-date" type="date" required value="${today}" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
             <div><label class="block text-xs font-semibold mb-1">Giờ *</label><input id="iv-time" type="time" required value="09:30" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
@@ -2170,7 +3262,7 @@
       if (error) { showToast('Lỗi tạo lịch: ' + error.message, 'error'); return; }
       db.tblLichPhongVan.push(data);
       if (['Chờ sàng lọc', 'Đang làm bài test'].includes(hs.s_trang_thai)) {
-        await moveCandidateStatus(maHS, 'Mời phỏng vấn');
+        await moveCandidateStatus(maHS, 'Mời phỏng vấn', true);
       }
       await sb.from('tbl_ho_so_ung_tuyen').update({ s_ngay_pv_cuoi: fmtDate(iso) }).eq('s_ma_hs', maHS);
       hs.s_ngay_pv_cuoi = fmtDate(iso);
@@ -2247,10 +3339,7 @@
                       return `
                         <tr>
                           <td class="px-3 py-3 font-medium text-slate-800">${esc(c)}</td>
-                          ${[1,2,3,4,5].map(n => `
-                            <td class="text-center py-2">
-                              <button type="button" ${locked?'disabled':''} onclick="state.scoreDraft.scores[${idx}]=${n};render();" class="rubric-btn ${curScore===n?'active':''}">${n}</button>
-                            </td>`).join('')}
+                          ${[1,2,3,4,5].map(n => `<td class="text-center py-2"><button type="button" ${locked?'disabled':''} onclick="state.scoreDraft.scores[${idx}]=${n};render();" class="rubric-btn ${curScore===n?'active':''}">${n}</button></td>`).join('')}
                         </tr>`;
                     }).join('')}
                   </tbody>
@@ -2287,19 +3376,11 @@
                     ${panelPhieu.map(p => {
                       const scorer = getUserById(p.s_ma_nguoi_cham);
                       const label = p.s_ma_nguoi_cham === state.currentUser.s_ma_nd ? 'Bạn' : (scorer?.s_ho_ten || p.s_ma_nguoi_cham);
-                      return `
-                        <tr>
-                          <td class="px-3 py-3"><div class="flex items-center gap-2">${renderAvatar(scorer||{s_ho_ten:label},'w-7 h-7 text-[10px]')}<span class="font-medium">${esc(label)}</span></div></td>
-                          <td class="px-3 py-3">${statusBadge(p.s_trang_thai)}</td>
-                          <td class="px-3 py-3 font-bold">${avgScoreOfPhieu(p.s_ma_phieu)}</td>
-                          <td class="px-3 py-3 text-xs">${esc(p.s_ket_luan)}</td>
-                        </tr>`;
+                      return `<tr><td class="px-3 py-3"><div class="flex items-center gap-2">${renderAvatar(scorer||{s_ho_ten:label},'w-7 h-7 text-[10px]')}<span class="font-medium">${esc(label)}</span></div></td><td class="px-3 py-3">${statusBadge(p.s_trang_thai)}</td><td class="px-3 py-3 font-bold">${avgScoreOfPhieu(p.s_ma_phieu)}</td><td class="px-3 py-3 text-xs">${esc(p.s_ket_luan)}</td></tr>`;
                     }).join('')}
                   </tbody>
                 </table>` : `<div class="text-xs text-slate-500 py-4">Chưa có phiếu đánh giá nào hiển thị (do chưa ai nộp hoặc chính sách chấm độc lập đang ẩn điểm thành viên khác).</div>`}
-              <p class="text-xs text-slate-500 leading-relaxed">
-                Bảo mật ở tầng Database (RLS): thành viên hội đồng chỉ xem được điểm người khác sau khi chính mình bấm <strong>Nộp phiếu</strong>.
-              </p>
+              <p class="text-xs text-slate-500 leading-relaxed">Bảo mật ở tầng Database (RLS): thành viên hội đồng chỉ xem được điểm người khác sau khi chính mình bấm <strong>Nộp phiếu</strong>.</p>
             </div>
           </div>
         </div>`;
@@ -2314,47 +3395,32 @@
 
       if (!myPhieu) {
         const { data, error } = await sb.from('tbl_phieu_danh_gia').insert({
-          s_ma_phieu: uid('PDG'),
-          s_ma_lich: ev.s_ma_lich,
-          s_ma_nguoi_cham: state.currentUser.s_ma_nd,
-          s_nhan_xet: state.scoreDraft.note,
-          s_ket_luan: state.scoreDraft.conclusion,
-          s_trang_thai: 'Đang chấm'
+          s_ma_phieu: uid('PDG'), s_ma_lich: ev.s_ma_lich, s_ma_nguoi_cham: state.currentUser.s_ma_nd,
+          s_nhan_xet: state.scoreDraft.note, s_ket_luan: state.scoreDraft.conclusion, s_trang_thai: 'Đang chấm'
         }).select().single();
         if (error) { showToast('Lỗi tạo phiếu chấm: ' + error.message, 'error'); return null; }
         myPhieu = data;
       } else {
         const { error } = await sb.from('tbl_phieu_danh_gia').update({
-          s_nhan_xet: state.scoreDraft.note,
-          s_ket_luan: state.scoreDraft.conclusion
+          s_nhan_xet: state.scoreDraft.note, s_ket_luan: state.scoreDraft.conclusion
         }).eq('s_ma_phieu', myPhieu.s_ma_phieu);
         if (error) { showToast('Lỗi lưu phiếu: ' + error.message, 'error'); return null; }
       }
 
       const criteriaRows = RUBRIC_CRITERIA.map((name, idx) => ({
-        s_ma_phieu: myPhieu.s_ma_phieu,
-        i_thu_tu: idx + 1,
-        s_ten_tieu_chi: name,
-        i_diem: Number(state.scoreDraft.scores[idx]) || 4
+        s_ma_phieu: myPhieu.s_ma_phieu, i_thu_tu: idx + 1, s_ten_tieu_chi: name, i_diem: Number(state.scoreDraft.scores[idx]) || 4
       }));
       const { error: dtcErr } = await sb.from('tbl_diem_tieu_chi').upsert(criteriaRows, { onConflict: 's_ma_phieu,i_thu_tu' });
       if (dtcErr) { showToast('Lỗi lưu điểm tiêu chí: ' + dtcErr.message, 'error'); return null; }
 
-      if (!silent) {
-        await refreshScorecards();
-        showToast('Đã lưu nháp phiếu đánh giá!', 'success');
-        render();
-      }
+      if (!silent) { await refreshScorecards(); showToast('Đã lưu nháp phiếu đánh giá!', 'success'); render(); }
       return myPhieu;
     }
 
     async function submitScorecard() {
       const myPhieu = await saveScorecardDraft(true);
       if (!myPhieu) return;
-      const { error } = await sb.from('tbl_phieu_danh_gia').update({
-        s_trang_thai: 'Đã nộp',
-        submitted_at: new Date().toISOString()
-      }).eq('s_ma_phieu', myPhieu.s_ma_phieu);
+      const { error } = await sb.from('tbl_phieu_danh_gia').update({ s_trang_thai: 'Đã nộp', submitted_at: new Date().toISOString() }).eq('s_ma_phieu', myPhieu.s_ma_phieu);
       if (error) { showToast('Lỗi nộp phiếu: ' + error.message, 'error'); return; }
       await logAction('Nộp phiếu đánh giá', `Lịch ${state.scorecardLichId} (${state.scoreDraft.conclusion})`);
       await refreshScorecards();
@@ -2390,10 +3456,7 @@
               </div>
               <div class="card p-6 space-y-5">
                 <div class="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <h2 class="text-xl font-bold text-slate-900">${esc(o.s_ten_uv)}</h2>
-                    <p class="text-xs text-slate-500 mt-0.5">${esc(o.s_vi_tri)} · ${esc(o.s_phong_ban)}</p>
-                  </div>
+                  <div><h2 class="text-xl font-bold text-slate-900">${esc(o.s_ten_uv)}</h2><p class="text-xs text-slate-500 mt-0.5">${esc(o.s_vi_tri)} · ${esc(o.s_phong_ban)}</p></div>
                   ${statusBadge(o.s_trang_thai)}
                 </div>
                 <div class="border border-slate-200 rounded-xl overflow-hidden text-sm">
@@ -2404,10 +3467,7 @@
                   <div class="grid grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">Điểm phỏng vấn</span><span>${esc(o.s_diem_pv || '—')}</span></div>
                   <div class="grid grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">Người đề xuất</span><span>${esc(o.s_nguoi_de_xuat || '—')}</span></div>
                 </div>
-                <div class="text-sm">
-                  <label class="block font-semibold text-slate-700 mb-1.5">Ý kiến phê duyệt</label>
-                  <textarea id="of-comment" ${!canApprove?'disabled':''} rows="2" class="w-full border border-slate-300 rounded-lg px-3 py-2 disabled:bg-slate-50">${esc(o.s_y_kien || '')}</textarea>
-                </div>
+                <div class="text-sm"><label class="block font-semibold text-slate-700 mb-1.5">Ý kiến phê duyệt</label><textarea id="of-comment" ${!canApprove?'disabled':''} rows="2" class="w-full border border-slate-300 rounded-lg px-3 py-2 disabled:bg-slate-50">${esc(o.s_y_kien || '')}</textarea></div>
                 <div class="flex flex-wrap gap-2">
                   ${canApprove && o.s_trang_thai==='Chờ duyệt' ? `
                     <button onclick="decideOffer('${esc(o.s_ma_offer)}','Đã duyệt')" class="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">Duyệt Offer</button>
@@ -2427,25 +3487,14 @@
       if (!cands.length) { showToast('Chưa có hồ sơ ứng viên phù hợp.', 'warning'); return; }
       openModal(`
         <form onsubmit="createOffer(event)" class="p-6 space-y-4 text-sm">
-          <div class="flex justify-between items-center">
-            <h3 class="text-lg font-bold text-slate-900">Đề xuất Offer mới (UC10)</h3>
-            <button type="button" onclick="closeModal()" class="text-slate-400 text-xl font-bold">&times;</button>
-          </div>
-          <div>
-            <label class="block text-xs font-semibold mb-1">Ứng viên *</label>
-            <select id="no-hs" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
-              ${cands.map(h => `<option value="${esc(h.s_ma_hs)}">${esc(getUV(h.s_ma_uv).s_ho_ten)} — ${esc(h.s_vi_tri_label)}</option>`).join('')}
-            </select>
-          </div>
+          <div class="flex justify-between items-center"><h3 class="text-lg font-bold text-slate-900">Đề xuất Offer mới (UC10)</h3><button type="button" onclick="closeModal()" class="text-slate-400 text-xl font-bold">&times;</button></div>
+          <div><label class="block text-xs font-semibold mb-1">Ứng viên *</label><select id="no-hs" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${cands.map(h => `<option value="${esc(h.s_ma_hs)}">${esc(getUV(h.s_ma_uv).s_ho_ten)} — ${esc(h.s_vi_tri_label)}</option>`).join('')}</select></div>
           <div class="grid grid-cols-2 gap-3">
             <div><label class="block text-xs font-semibold mb-1">Mức lương đề xuất (VNĐ) *</label><input id="no-sal" type="number" min="1000000" step="500000" required value="18000000" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
             <div><label class="block text-xs font-semibold mb-1">Ngày nhận việc</label><input id="no-date" placeholder="01/02/2027" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
           </div>
           <div><label class="block text-xs font-semibold mb-1">Ghi chú / Điểm PV</label><input id="no-note" placeholder="VD: Hội đồng đánh giá 4.2/5" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button>
-            <button type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold">Tạo đề xuất</button>
-          </div>
+          <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold">Tạo đề xuất</button></div>
         </form>`);
     }
 
@@ -2456,29 +3505,21 @@
       const tin = db.tblTinTuyenDung.find(t => t.s_ma_tin === hs.s_ma_tin);
       const vt = tin?.s_ma_vt ? db.tblViTriTuyenDung.find(v => v.s_ma_vt === tin.s_ma_vt) : null;
       const row = {
-        s_ma_offer: uid('OF'),
-        s_ma_hs: maHS,
-        s_ten_uv: getUV(hs.s_ma_uv).s_ho_ten,
-        s_vi_tri: hs.s_vi_tri_label,
-        s_phong_ban: getDept(tin?.s_ma_pb).s_ten_pb,
-        f_muc_luong: Number(document.getElementById('no-sal').value),
-        f_min_luong: Number(vt?.f_min_luong || 0),
-        f_max_luong: Number(vt?.f_max_luong || 0),
+        s_ma_offer: uid('OF'), s_ma_hs: maHS, s_ten_uv: getUV(hs.s_ma_uv).s_ho_ten, s_vi_tri: hs.s_vi_tri_label,
+        s_phong_ban: getDept(tin?.s_ma_pb).s_ten_pb, f_muc_luong: Number(document.getElementById('no-sal').value),
+        f_min_luong: Number(vt?.f_min_luong || 0), f_max_luong: Number(vt?.f_max_luong || 0),
         s_khung_luong: vt?.s_khung_luong || tin?.s_muc_luong || '—',
         d_ngay_nhan_viec: document.getElementById('no-date').value.trim(),
         s_diem_pv: document.getElementById('no-note').value.trim(),
-        s_nguoi_de_xuat: state.currentUser.s_ho_ten,
-        s_trang_thai: 'Chờ duyệt'
+        s_nguoi_de_xuat: state.currentUser.s_ho_ten, s_trang_thai: 'Chờ duyệt'
       };
       const { data, error } = await sb.from('tbl_offer').insert(row).select().single();
       if (error) { showToast('Lỗi tạo Offer: ' + error.message, 'error'); return; }
       db.tblOffer.unshift(data);
       state.selectedOfferId = data.s_ma_offer;
-      if (can('hoso', 'sua')) await moveCandidateStatus(maHS, 'Chờ duyệt Offer');
+      if (can('hoso', 'sua')) await moveCandidateStatus(maHS, 'Chờ duyệt Offer', true);
       await logAction('Đề xuất Offer', `${row.s_ten_uv} · ${formatMoney(row.f_muc_luong)}`);
-      closeModal();
-      showToast('Đã tạo đề xuất Offer!', 'success');
-      render();
+      closeModal(); showToast('Đã tạo đề xuất Offer!', 'success'); render();
     }
 
     async function decideOffer(id, st) {
@@ -2487,13 +3528,11 @@
       const comment = document.getElementById('of-comment')?.value || '';
       const { error } = await sb.from('tbl_offer').update({ s_trang_thai: st, s_y_kien: comment }).eq('s_ma_offer', id);
       if (error) { showToast('Lỗi cập nhật Offer: ' + error.message, 'error'); return; }
-      o.s_trang_thai = st;
-      o.s_y_kien = comment;
-      if (st === 'Đã gửi Offer' && can('hoso', 'sua')) await moveCandidateStatus(o.s_ma_hs, 'Đã gửi Offer');
-      if (st === 'Ứng viên đồng ý' && can('hoso', 'sua')) await moveCandidateStatus(o.s_ma_hs, 'Nhận việc');
+      o.s_trang_thai = st; o.s_y_kien = comment;
+      if (st === 'Đã gửi Offer' && can('hoso', 'sua')) await moveCandidateStatus(o.s_ma_hs, 'Đã gửi Offer', true);
+      if (st === 'Ứng viên đồng ý' && can('hoso', 'sua')) await moveCandidateStatus(o.s_ma_hs, 'Nhận việc', true);
       await logAction('Cập nhật Offer', `${o.s_ten_uv} → ${st}`);
-      showToast(`Offer của ${o.s_ten_uv}: ${st}!`, 'success');
-      render();
+      showToast(`Offer của ${o.s_ten_uv}: ${st}!`, 'success'); render();
     }
 
     /* ---------- 8. KHO ỨNG VIÊN (UC13) ---------- */
@@ -2514,13 +3553,7 @@
                 return `
                   <div class="card p-5 space-y-3">
                     <div class="flex justify-between items-start gap-2">
-                      <div class="flex items-center gap-2.5">
-                        ${renderAvatar(uv, 'w-10 h-10 text-xs')}
-                        <div>
-                          <h4 class="font-bold text-slate-900">${esc(uv.s_ho_ten)}</h4>
-                          <p class="text-xs text-slate-500">${esc(h.s_vi_tri_label)} · Match: ${h.i_diem_match}%</p>
-                        </div>
-                      </div>
+                      <div class="flex items-center gap-2.5">${renderAvatar(uv, 'w-10 h-10 text-xs')}<div><h4 class="font-bold text-slate-900">${esc(uv.s_ho_ten)}</h4><p class="text-xs text-slate-500">${esc(h.s_vi_tri_label)} · Match: ${h.i_diem_match}%</p></div></div>
                       ${statusBadge(uv.b_blacklist ? 'Blacklist' : h.s_trang_thai)}
                     </div>
                     <div class="flex flex-wrap gap-1">${getSkills(h.s_ma_hs).map(k => `<span class="px-2 py-0.5 rounded bg-slate-100 text-xs">${esc(k)}</span>`).join('')}</div>
@@ -2535,13 +3568,11 @@
     async function reEngageCandidate(maHS) {
       const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
       const uv = getUV(h.s_ma_uv);
-      if (uv.b_blacklist) {
-        showToast(`Cảnh báo: ${uv.s_ho_ten} nằm trong Blacklist, không được gắn lại!`, 'error'); return;
-      }
-      await moveCandidateStatus(maHS, 'Chờ sàng lọc');
+      if (uv.b_blacklist) { showToast(`Cảnh báo: ${uv.s_ho_ten} nằm trong Blacklist, không được gắn lại!`, 'error'); return; }
+      await moveCandidateStatus(maHS, 'Chờ sàng lọc', true);
     }
 
-    /* ---------- 9. BÁO CÁO (UC14 — DỮ LIỆU THỰC) ---------- */
+    /* ---------- 9. BÁO CÁO (UC14) ---------- */
     function renderReports() {
       const channels = computeChannelStats();
       return `
@@ -2583,10 +3614,10 @@
     }
 
     function exportCSV() {
-      const rows = [['MaHS','MaTraCuu','HoTen','Email','ViTri','Nguon','MatchRate','TrangThai','NgayNop']];
+      const rows = [['MaHS','HoTen','Email','ViTri','Nguon','MatchRate','TrangThai','NgayNop']];
       db.tblHoSoUngTuyen.forEach(h => {
         const uv = getUV(h.s_ma_uv);
-        rows.push([h.s_ma_hs, h.s_ma_tra_cuu || '', uv.s_ho_ten, uv.s_email, h.s_vi_tri_label, h.s_nguon_ho_so, h.i_diem_match, h.s_trang_thai, fmtDate(h.d_ngay_nop)]);
+        rows.push([h.s_ma_hs, uv.s_ho_ten, uv.s_email, h.s_vi_tri_label, h.s_nguon_ho_so, h.i_diem_match, h.s_trang_thai, fmtDate(h.d_ngay_nop)]);
       });
       const csv = '\uFEFF' + rows.map(r => r.map(x => `"${String(x).replace(/"/g,'""')}"`).join(',')).join('\n');
       const a = document.createElement('a');
@@ -2616,7 +3647,7 @@
       const perms = db.rolePermissions[state.selectedRole] || {};
       const permLabels = [
         { k:'yc', l:'Yêu cầu tuyển dụng' },
-        { k:'hoso', l:'Hồ sơ ứng viên' },
+        { k:'hoso', l:'Hồ sơ ứng viên & Bài test' },
         { k:'luong', l:'Lương mong muốn' },
         { k:'diem', l:'Điểm phỏng vấn' },
         { k:'offer', l:'Phê duyệt Offer' },
@@ -2655,22 +3686,11 @@
               </select>
             </div>
             <table class="w-full text-xs text-left">
-              <thead class="bg-slate-50 text-slate-600">
-                <tr><th class="px-3 py-2">Chức năng</th><th class="px-3 py-2 text-center">Xem</th><th class="px-3 py-2 text-center">Sửa / Duyệt</th></tr>
-              </thead>
+              <thead class="bg-slate-50 text-slate-600"><tr><th class="px-3 py-2">Chức năng</th><th class="px-3 py-2 text-center">Xem</th><th class="px-3 py-2 text-center">Sửa / Duyệt</th></tr></thead>
               <tbody class="divide-y divide-slate-100">
                 ${permLabels.map(pl => {
                   const p = perms[pl.k] || { xem:false, sua:false };
-                  return `
-                    <tr>
-                      <td class="px-3 py-2.5 font-medium text-slate-700">${esc(pl.l)}</td>
-                      <td class="px-3 py-2.5 text-center">
-                        <input type="checkbox" ${p.xem?'checked':''} onchange="togglePerm('${esc(state.selectedRole)}','${pl.k}','xem',this.checked)" class="w-4 h-4 rounded accent-brand-600 cursor-pointer" />
-                      </td>
-                      <td class="px-3 py-2.5 text-center">
-                        <input type="checkbox" ${p.sua?'checked':''} onchange="togglePerm('${esc(state.selectedRole)}','${pl.k}','sua',this.checked)" class="w-4 h-4 rounded accent-brand-600 cursor-pointer" />
-                      </td>
-                    </tr>`;
+                  return `<tr><td class="px-3 py-2.5 font-medium text-slate-700">${esc(pl.l)}</td><td class="px-3 py-2.5 text-center"><input type="checkbox" ${p.xem?'checked':''} onchange="togglePerm('${esc(state.selectedRole)}','${pl.k}','xem',this.checked)" class="w-4 h-4 rounded accent-brand-600 cursor-pointer" /></td><td class="px-3 py-2.5 text-center"><input type="checkbox" ${p.sua?'checked':''} onchange="togglePerm('${esc(state.selectedRole)}','${pl.k}','sua',this.checked)" class="w-4 h-4 rounded accent-brand-600 cursor-pointer" /></td></tr>`;
                 }).join('')}
               </tbody>
             </table>
@@ -2682,9 +3702,7 @@
     async function toggleUserLock(maND) {
       const u = db.tblNguoiDung.find(x => x.s_ma_nd === maND);
       if (!u) return;
-      if (state.currentUser.s_ma_nd === maND && u.s_trang_thai === 'Hoạt động') {
-        showToast('Không thể tự khóa tài khoản đang đăng nhập.', 'warning'); return;
-      }
+      if (state.currentUser.s_ma_nd === maND && u.s_trang_thai === 'Hoạt động') { showToast('Không thể tự khóa tài khoản đang đăng nhập.', 'warning'); return; }
       const next = u.s_trang_thai === 'Hoạt động' ? 'Đã khóa' : 'Hoạt động';
       const { error } = await sb.from('tbl_nguoi_dung').update({ s_trang_thai: next }).eq('s_ma_nd', maND);
       if (error) { showToast('Lỗi cập nhật trạng thái: ' + error.message, 'error'); return; }
@@ -2774,33 +3792,21 @@
       let avatarVal = state.profDraftAvatar || null;
 
       try {
-        // Upload ảnh cắt 256x256 JPEG lên Supabase Storage bucket avatars nếu là ảnh tải từ máy
         if (avatarVal && avatarVal.startsWith('data:image/') && state.authUser) {
           const blob = dataUrlToBlob(avatarVal);
           const path = `${state.authUser.id}/avatar_${Date.now()}.jpg`;
           const upRes = await sb.storage.from('avatars').upload(path, blob, { contentType: 'image/jpeg', upsert: true });
-          if (!upRes.error) {
-            avatarVal = sb.storage.from('avatars').getPublicUrl(path).data.publicUrl;
-          }
+          if (!upRes.error) { avatarVal = sb.storage.from('avatars').getPublicUrl(path).data.publicUrl; }
         }
-        const patch = {
-          s_ho_ten: newName,
-          s_so_dien_thoai: newPhone,
-          s_avatar: avatarVal,
-          s_avatar_color: state.profDraftColor || '#1558d6'
-        };
+        const patch = { s_ho_ten: newName, s_so_dien_thoai: newPhone, s_avatar: avatarVal, s_avatar_color: state.profDraftColor || '#1558d6' };
         const { error } = await sb.from('tbl_nguoi_dung').update(patch).eq('s_ma_nd', u.s_ma_nd);
         if (error) throw error;
         Object.assign(u, patch);
         const listItem = db.tblNguoiDung.find(x => x.s_ma_nd === u.s_ma_nd);
         if (listItem) Object.assign(listItem, patch);
         await logAction('Cập nhật hồ sơ / avatar', `${u.s_ho_ten}`);
-        closeModal();
-        showToast('Đã lưu hồ sơ & ảnh đại diện lên Supabase!', 'success');
-        render();
-      } catch (err) {
-        showToast('Lỗi cập nhật hồ sơ: ' + (err.message || err), 'error');
-      }
+        closeModal(); showToast('Đã lưu hồ sơ & ảnh đại diện lên Supabase!', 'success'); render();
+      } catch (err) { showToast('Lỗi cập nhật hồ sơ: ' + (err.message || err), 'error'); }
     }
 
     function openProfileModal() {
@@ -2810,10 +3816,7 @@
       state.profDraftColor = u.s_avatar_color || '#1558d6';
       openModal(`
         <form onsubmit="saveProfile(event)" class="p-6 space-y-4 text-sm">
-          <div class="flex justify-between items-center">
-            <h3 class="text-lg font-bold text-slate-900">Hồ sơ cá nhân & Ảnh đại diện</h3>
-            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button>
-          </div>
+          <div class="flex justify-between items-center"><h3 class="text-lg font-bold text-slate-900">Hồ sơ cá nhân & Ảnh đại diện</h3><button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button></div>
           ${buildAvatarPickerHTML('prof', state.profDraftAvatar, state.profDraftColor, u.s_ho_ten)}
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><label class="block text-xs font-semibold mb-1">Họ và tên</label><input id="pf-name" required value="${esc(u.s_ho_ten)}" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
@@ -2823,10 +3826,7 @@
             <div><label class="block text-xs font-semibold mb-1">Email (chỉ xem)</label><input disabled value="${esc(u.s_email)}" class="w-full border border-slate-200 bg-slate-50 rounded-lg px-3 py-2 text-slate-500" /></div>
             <div><label class="block text-xs font-semibold mb-1">Vai trò</label><input disabled value="${esc(u.s_vai_tro)}" class="w-full border border-slate-200 bg-slate-50 rounded-lg px-3 py-2 text-slate-500" /></div>
           </div>
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button>
-            <button type="submit" class="px-5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg font-semibold">Lưu thay đổi</button>
-          </div>
+          <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg font-semibold">Lưu thay đổi</button></div>
         </form>`);
     }
 
@@ -2849,8 +3849,7 @@
       const { error } = await sb.auth.updateUser({ password: p1 });
       if (error) { showToast('Lỗi đổi mật khẩu: ' + error.message, 'error'); return; }
       await logAction('Đổi mật khẩu', state.currentUser?.s_email || '');
-      closeModal();
-      showToast('Đã cập nhật mật khẩu thành công!', 'success');
+      closeModal(); showToast('Đã cập nhật mật khẩu thành công!', 'success');
     }
 
     function openAddUserModal() {
@@ -2858,10 +3857,7 @@
       state.admDraftColor = '#1558d6';
       openModal(`
         <form onsubmit="addUser(event)" class="p-6 space-y-4 text-sm">
-          <div class="flex justify-between items-center">
-            <h3 class="text-lg font-bold text-slate-900">Tạo tài khoản nhân viên (UC16)</h3>
-            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button>
-          </div>
+          <div class="flex justify-between items-center"><h3 class="text-lg font-bold text-slate-900">Tạo tài khoản nhân viên (UC16)</h3><button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button></div>
           ${buildAvatarPickerHTML('adm', state.admDraftAvatar, state.admDraftColor, 'Mới')}
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><label class="block text-xs font-semibold mb-1">Họ và tên *</label><input id="nu-name" required placeholder="Nguyễn Văn B" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
@@ -2879,18 +3875,10 @@
                 <button type="button" onclick="document.getElementById('nu-pass').value='ATS@'+Math.floor(1000+Math.random()*9000)" class="px-2.5 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-semibold whitespace-nowrap">Ngẫu nhiên</button>
               </div>
             </div>
-            <div>
-              <label class="block text-xs font-semibold mb-1">Vai trò *</label>
-              <select id="nu-role" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${DEFAULT_ROLE_LIST.concat(['Ứng viên']).map(r=>`<option>${r}</option>`).join('')}</select>
-            </div>
+            <div><label class="block text-xs font-semibold mb-1">Vai trò *</label><select id="nu-role" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${DEFAULT_ROLE_LIST.concat(['Ứng viên']).map(r=>`<option>${r}</option>`).join('')}</select></div>
           </div>
-          <p class="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2.5">
-            Lưu ý: Nếu Supabase bật <strong>Confirm email</strong>, nhân viên cần bấm xác nhận trong hộp thư trước khi đăng nhập lần đầu.
-          </p>
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button>
-            <button type="submit" class="px-5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg font-semibold">Tạo tài khoản</button>
-          </div>
+          <p class="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2.5">Lưu ý: Nếu Supabase bật <strong>Confirm email</strong>, nhân viên cần bấm xác nhận trong hộp thư trước khi đăng nhập lần đầu.</p>
+          <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-brand-600 hover:bg-brand-700 text-white rounded-lg font-semibold">Tạo tài khoản</button></div>
         </form>`);
     }
 
@@ -2903,37 +3891,22 @@
       const pass = document.getElementById('nu-pass').value;
       const role = document.getElementById('nu-role').value;
       if (pass.length < 6) { showToast('Mật khẩu tối thiểu 6 ký tự.', 'error'); return; }
-
       try {
         const tempClient = createTempAuthClient();
-        const { data, error } = await tempClient.auth.signUp({
-          email, password: pass,
-          options: { data: { ho_ten: name, so_dien_thoai: phone, ten_dang_nhap: username } }
-        });
+        const { data, error } = await tempClient.auth.signUp({ email, password: pass, options: { data: { ho_ten: name, so_dien_thoai: phone, ten_dang_nhap: username } } });
         if (error) throw error;
         const newAuthId = data.user?.id;
         if (!newAuthId) throw new Error('Không tạo được Auth user.');
-
-        // Đợi trigger tạo dòng tbl_nguoi_dung rồi nâng vai trò bằng phiên Admin
         await new Promise(r => setTimeout(r, 600));
         const { data: updated, error: upErr } = await sb.from('tbl_nguoi_dung').update({
-          s_vai_tro: role,
-          s_ho_ten: name,
-          s_so_dien_thoai: phone,
-          s_avatar: state.admDraftAvatar || null,
-          s_avatar_color: state.admDraftColor || '#1558d6'
+          s_vai_tro: role, s_ho_ten: name, s_so_dien_thoai: phone,
+          s_avatar: state.admDraftAvatar || null, s_avatar_color: state.admDraftColor || '#1558d6'
         }).eq('auth_user_id', newAuthId).select().maybeSingle();
-
         if (upErr) throw upErr;
-        if (updated) db.tblNguoiDung.push(updated);
-        else await loadInternalData();
+        if (updated) db.tblNguoiDung.push(updated); else await loadInternalData();
         await logAction('Thêm tài khoản', `${name} (${email}) — ${role}`);
-        closeModal();
-        showToast(`Đã tạo tài khoản ${email} (${role})!`, 'success');
-        render();
-      } catch (err) {
-        showToast('Lỗi tạo tài khoản: ' + (err.message || err), 'error');
-      }
+        closeModal(); showToast(`Đã tạo tài khoản ${email} (${role})!`, 'success'); render();
+      } catch (err) { showToast('Lỗi tạo tài khoản: ' + (err.message || err), 'error'); }
     }
 
     function openEditUserModal(maND) {
@@ -2943,10 +3916,7 @@
       state.admDraftColor = u.s_avatar_color || '#1558d6';
       openModal(`
         <form onsubmit="saveEditUser(event,'${esc(u.s_ma_nd)}')" class="p-6 space-y-4 text-sm">
-          <div class="flex justify-between items-center">
-            <h3 class="text-lg font-bold text-slate-900">Sửa tài khoản: ${esc(u.s_ho_ten)}</h3>
-            <button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button>
-          </div>
+          <div class="flex justify-between items-center"><h3 class="text-lg font-bold text-slate-900">Sửa tài khoản: ${esc(u.s_ho_ten)}</h3><button type="button" onclick="closeModal()" class="text-slate-400 hover:text-slate-700 text-xl font-bold">&times;</button></div>
           ${buildAvatarPickerHTML('adm', state.admDraftAvatar, state.admDraftColor, u.s_ho_ten)}
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div><label class="block text-xs font-semibold mb-1">Họ và tên *</label><input id="eu-name" required value="${esc(u.s_ho_ten)}" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
@@ -2956,10 +3926,7 @@
             <div><label class="block text-xs font-semibold mb-1">Vai trò</label><select id="eu-role" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${DEFAULT_ROLE_LIST.concat(['Ứng viên']).map(r=>`<option ${u.s_vai_tro===r?'selected':''}>${r}</option>`).join('')}</select></div>
             <div><label class="block text-xs font-semibold mb-1">Trạng thái</label><select id="eu-status" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"><option value="Hoạt động" ${u.s_trang_thai==='Hoạt động'?'selected':''}>Hoạt động</option><option value="Chờ duyệt" ${u.s_trang_thai==='Chờ duyệt'?'selected':''}>Chờ duyệt</option><option value="Đã khóa" ${u.s_trang_thai==='Đã khóa'?'selected':''}>Đã khóa</option></select></div>
           </div>
-          <div class="flex justify-end gap-2 pt-2">
-            <button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button>
-            <button type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold">Lưu cập nhật</button>
-          </div>
+          <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold">Lưu cập nhật</button></div>
         </form>`);
     }
 
