@@ -569,6 +569,10 @@
 
       await Promise.all(tasks);
 
+      // Lịch phỏng vấn và Offer của ứng viên đã xóa dữ liệu thì không hiện nữa
+      db.tblLichPhongVan = db.tblLichPhongVan.filter(x => x.s_ten_uv !== TEN_DA_XOA);
+      db.tblOffer = db.tblOffer.filter(x => x.s_ten_uv !== TEN_DA_XOA);
+
       if (!db.tblLichPhongVan.some(l => l.s_ma_lich === state.scorecardLichId)) {
         state.scorecardLichId = db.tblLichPhongVan[0]?.s_ma_lich || '';
       }
@@ -725,6 +729,7 @@
     }
 
     /* ---------- ĐỢT 1: quyền lưu dữ liệu, điều kiện Offer ---------- */
+    const TEN_DA_XOA = 'Ứng viên đã xóa dữ liệu';
     const LY_DO_TU_CHOI = 'Ứng viên từ chối Offer';
     function hetHanLuu(h) { return !!h.d_han_luu && Date.now() > new Date(h.d_han_luu).getTime(); }
     // Hồ sơ không đạt phải xóa: ứng viên yêu cầu, không đồng ý lưu, hoặc hết hạn 24 tháng
@@ -955,7 +960,7 @@
                   </div>
                 </div>`).join('') : `
                 <div class="card p-10 text-center text-slate-500">
-                  Hiện chưa có vị trí phù hợp. <button onclick="state.jobSearch='';state.jobLoc='';state.jobDept='';state.jobLevel='';state.jobType='';render();" class="text-brand-600 font-semibold underline">Xóa bộ lọc</button>
+                  ${db.tblTinTuyenDung.some(j => j.s_trang_thai === 'Đang đăng') ? '' : 'Công ty hiện chưa đăng tuyển vị trí nào. Bạn quay lại sau nhé.'}<span class="${db.tblTinTuyenDung.some(j => j.s_trang_thai === 'Đang đăng') ? '' : 'hidden'}">Hiện chưa có vị trí phù hợp. </span><button onclick="state.jobSearch='';state.jobLoc='';state.jobDept='';state.jobLevel='';state.jobType='';render();" class="${db.tblTinTuyenDung.some(j => j.s_trang_thai === 'Đang đăng') ? '' : 'hidden'} text-brand-600 font-semibold underline">Xóa bộ lọc</button>
                 </div>`}
             </div>
           </div>
@@ -2296,6 +2301,7 @@
             <p class="text-sm text-slate-600">Tin ở trạng thái <strong>Đang đăng</strong> sẽ hiển thị trực tiếp trên Career Site công khai.</p>
             ${canEdit ? `<button onclick="openNewJobModal()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold">+ Đăng tin tuyển dụng</button>` : ''}
           </div>
+          ${db.tblTinTuyenDung.length ? '' : `<div class="card p-10 text-center text-sm text-slate-500">Chưa có tin tuyển dụng nào. Lập yêu cầu tuyển dụng, chờ duyệt rồi đăng tin.</div>`}
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             ${db.tblTinTuyenDung.map(j => `
               <div class="card p-5 space-y-3">
@@ -3761,19 +3767,25 @@
         </div>`, 'max-w-md');
     }
 
+    // Xóa tệp CV trong Storage. Trả về chuỗi rỗng nếu xong, ngược lại là nội dung lỗi
+    async function removeCVFile(maHS) {
+      const path = getCV(maHS).s_storage_path;
+      if (!path) return '';
+      const { data, error } = await sb.storage.from('cv-files').remove([path]);
+      if (error) return 'Chưa xóa được tệp CV: ' + error.message;
+      if (!data?.length) {
+        // Danh sách rỗng: tệp không còn, hoặc không có quyền xóa
+        const chk = await sb.storage.from('cv-files').createSignedUrl(path, 10);
+        if (chk.data?.signedUrl) return 'Chưa có quyền xóa tệp CV. Hãy kiểm tra Storage → Policies của cv-files.';
+      }
+      return '';
+    }
+
     async function deleteCandidateData(maHS, btn) {
       btn.disabled = true; btn.textContent = 'Đang xóa...';
       const fail = m => { btn.disabled = false; btn.textContent = 'Xóa dữ liệu'; showToast(m, 'error'); };
-      const path = getCV(maHS).s_storage_path;
-      if (path) {
-        // Storage trả về danh sách tệp đã xóa; rỗng nghĩa là không có quyền hoặc tệp không còn
-        const { data, error } = await sb.storage.from('cv-files').remove([path]);
-        if (error) return fail('Chưa xóa được tệp CV: ' + error.message);
-        if (!data?.length) {
-          const chk = await sb.storage.from('cv-files').createSignedUrl(path, 10);
-          if (chk.data?.signedUrl) return fail('Chưa có quyền xóa tệp CV. Hãy kiểm tra Storage → Policies của cv-files.');
-        }
-      }
+      const loi = await removeCVFile(maHS);
+      if (loi) return fail(loi);
       const { error } = await sb.rpc('xoa_du_lieu_ung_vien', { p_ma_hs: maHS });
       if (error) return fail(error.message);
       await logAction('Xóa dữ liệu ứng viên', `Hồ sơ ${maHS}`);
@@ -3875,13 +3887,13 @@
         <div class="grid grid-cols-1 xl:grid-cols-[1.45fr_0.85fr] gap-5">
           <div class="card p-5 overflow-x-auto">
             <div class="flex items-center justify-between mb-4">
-              <h3 class="font-bold text-slate-900">Danh sách tài khoản (${db.tblNguoiDung.length})</h3>
+              <h3 class="font-bold text-slate-900">Danh sách tài khoản (${db.tblNguoiDung.filter(u => !u.b_da_xoa).length})</h3>
               <button onclick="openAddUserModal()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-xs font-semibold">+ Thêm tài khoản</button>
             </div>
             <table class="w-full min-w-[600px] text-sm text-left">
               <thead class="bg-slate-50 text-xs text-slate-600"><tr><th class="px-3 py-2.5">Họ tên</th><th class="px-3 py-2.5">Email</th><th class="px-3 py-2.5">Vai trò</th><th class="px-3 py-2.5">Trạng thái</th><th class="px-3 py-2.5"></th></tr></thead>
               <tbody class="divide-y divide-slate-100">
-                ${db.tblNguoiDung.map(u => `
+                ${db.tblNguoiDung.filter(u => !u.b_da_xoa).map(u => `
                   <tr>
                     <td class="px-3 py-3 font-semibold"><div class="flex items-center gap-2.5">${renderAvatar(u,'w-8 h-8 text-[11px]')}<span>${esc(u.s_ho_ten)}</span></div></td>
                     <td class="px-3 py-3 text-slate-600">${esc(u.s_email)}</td>
@@ -3890,6 +3902,7 @@
                     <td class="px-3 py-3 text-right whitespace-nowrap">
                       <button onclick="openEditUserModal('${esc(u.s_ma_nd)}')" class="text-xs font-semibold text-brand-600 hover:underline">Sửa</button> ·
                       <button onclick="toggleUserLock('${esc(u.s_ma_nd)}')" class="text-xs font-semibold text-slate-600 hover:underline">${u.s_trang_thai==='Hoạt động'?'Khóa':'Mở khóa'}</button>
+                      ${u.s_ma_nd !== state.currentUser.s_ma_nd ? `· <button onclick="openDeleteUserModal('${esc(u.s_ma_nd)}')" class="text-xs font-semibold text-rose-600 hover:underline">Xóa</button>` : '<span class="text-xs text-slate-400">· Đang dùng</span>'}
                     </td>
                   </tr>`).join('')}
               </tbody>
@@ -3915,6 +3928,68 @@
             <p class="text-[11px] text-slate-500">Lưu trực tiếp vào bảng <code>role_permissions</code> trên Supabase và có hiệu lực bảo mật ngay lập tức ở RLS.</p>
           </div>
         </div>`;
+    }
+
+    // Hồ sơ ứng tuyển nộp bằng cùng email với tài khoản ứng viên
+    function hoSoCuaTaiKhoan(u) {
+      const mail = String(u.s_email || '').trim().toLowerCase();
+      if (!mail || u.s_vai_tro !== 'Ứng viên') return [];
+      return hoSoConDuLieu().filter(h => String(getUV(h.s_ma_uv).s_email || '').trim().toLowerCase() === mail);
+    }
+
+    function openDeleteUserModal(maND) {
+      const u = getUserById(maND);
+      if (!u) return;
+      const tatCa = hoSoCuaTaiKhoan(u);
+      const xoaDuoc = tatCa.filter(h => h.s_trang_thai !== 'Nhận việc');
+      const daNhan = tatCa.length - xoaDuoc.length;
+      openModal(`
+        <div class="p-6 space-y-4 text-sm">
+          <h3 class="text-lg font-bold text-slate-900">Xóa tài khoản ${esc(u.s_ho_ten)}?</h3>
+          <p class="text-slate-600">${esc(u.s_email)} · ${esc(u.s_vai_tro)}</p>
+          <p class="text-slate-600">Người này không đăng nhập được nữa. Nếu họ từng chấm điểm hoặc duyệt hồ sơ, tên vẫn được giữ trong lịch sử. <strong>Không thể hoàn tác.</strong> Nếu chỉ muốn tạm ngừng, hãy dùng <strong>Khóa</strong>.</p>
+          ${xoaDuoc.length ? `
+            <label class="flex items-start gap-2.5 p-3 rounded-lg border border-rose-200 bg-rose-50 cursor-pointer">
+              <input id="du-hoso" type="checkbox" onchange="document.getElementById('du-btn').textContent=this.checked?'Xóa tài khoản và hồ sơ':'Xóa tài khoản'" class="mt-0.5 w-4 h-4 accent-rose-600" />
+              <span class="text-slate-800"><strong>Xóa luôn hồ sơ ứng tuyển của người này (${xoaDuoc.length})</strong>
+                <span class="block text-xs text-slate-600 mt-1">${xoaDuoc.map(h => `${esc(h.s_vi_tri_label)}: ${esc(h.s_trang_thai)}`).join('<br/>')}</span>
+                <span class="block text-xs text-slate-600 mt-1">Gồm CV, bài test, thông tin liên hệ. Không chọn thì hồ sơ vẫn còn trong web.</span></span>
+            </label>` : u.s_vai_tro === 'Ứng viên' ? `<p class="text-xs text-slate-500">Không có hồ sơ ứng tuyển nào cần xóa theo email này.</p>` : ''}
+          ${daNhan ? `<p class="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-lg p-2.5">${daNhan} hồ sơ đã nhận việc sẽ được giữ lại vì thuộc dữ liệu nhân viên.</p>` : ''}
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-lg border">Hủy</button>
+            <button id="du-btn" type="button" onclick="deleteUser('${esc(maND)}',this)" class="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold disabled:opacity-60">Xóa tài khoản</button>
+          </div>
+        </div>`, 'max-w-md');
+    }
+
+    async function deleteUser(maND, btn) {
+      const u = getUserById(maND);
+      if (!u) return;
+      const ten = u.s_ho_ten, email = u.s_email;
+      const kemHoSo = !!document.getElementById('du-hoso')?.checked;
+      btn.disabled = true;
+      if (kemHoSo) {
+        for (const h of hoSoCuaTaiKhoan(u).filter(x => x.s_trang_thai !== 'Nhận việc')) {
+          const loi = await removeCVFile(h.s_ma_hs);
+          if (loi) { btn.disabled = false; showToast(loi, 'error'); return; }
+        }
+      }
+      const { data, error } = await sb.rpc('xoa_tai_khoan', { p_ma_nd: maND, p_xoa_ho_so: kemHoSo });
+      if (error) {
+        btn.disabled = false;
+        showToast(/could not find|schema cache/i.test(error.message) ? 'Chưa có chức năng này trong cơ sở dữ liệu. Hãy chạy file ATS_Buoc6_XoaTaiKhoan.sql.' : error.message, 'error');
+        return;
+      }
+      if (data?.giu_lich_su) { u.b_da_xoa = true; u.s_trang_thai = 'Đã khóa'; }
+      else db.tblNguoiDung = db.tblNguoiDung.filter(x => x.s_ma_nd !== maND);
+      const soHS = Number(data?.ho_so_da_xoa || 0);
+      // Đã xóa hồ sơ thì nhật ký chỉ ghi mã, không ghi lại tên và email
+      await logAction('Xóa tài khoản', soHS ? `${maND}, kèm ${soHS} hồ sơ ứng tuyển` : `${ten} (${email})`);
+      if (soHS) await loadInternalData();
+      closeModal();
+      showToast(soHS ? `Đã xóa tài khoản và ${soHS} hồ sơ ứng tuyển.` : `Đã xóa tài khoản ${ten}.`, 'success');
+      render();
     }
 
     async function toggleUserLock(maND) {
