@@ -405,7 +405,10 @@
       tblBaiTest: [],
       tblCauHoiTest: [],
       tblBaiLamUngVien: [],
-      testModuleReady: true
+      testModuleReady: true,
+      // Đợt 1
+      dot1Ready: true,
+      offerDuDieuKien: []
     };
 
     let state = {
@@ -429,7 +432,7 @@
       // Apply form
       cvFile: null,
       uploadedFileName: '',
-      appDraft: { name:'', dob:'', email:'', phone:'', extra:'', salary:'', expYears:'1', edu:'', lang:'', skills:'', consentData:false, consentPool:true },
+      appDraft: { name:'', dob:'', email:'', phone:'', extra:'', salary:'', expYears:'1', edu:'', lang:'', skills:'', consentData:false, consentPool:false },
       // Lookup & Online Test Room (candidate)
       lookupCode: '', lookupEmail: '', lookupResult: null, lookupNotFound: false,
       testSession: null, // { data, answers, remainingSec, timerId, saveTimerId, lastSavedText, submitting }
@@ -451,7 +454,7 @@
       // Admin
       selectedRole: 'Chuyên viên HR',
       // Talent pool
-      poolSkill: '',
+      poolSkill: '', poolTab: 'kho',
       // Scorecard
       scorecardLichId: '',
       scoreDraft: { lichId:'', scores:[4,4,4,4,4], note:'', conclusion:'Đạt' },
@@ -561,6 +564,8 @@
       if (can('log', 'xem')) {
         tasks.push(sb.from('tbl_nhat_ky_he_thong').select('*').order('d_thoi_gian', { ascending: false }).limit(200).then(r => { if (!r.error) db.tblNhatKyHeThong = r.data || []; }));
       } else db.tblNhatKyHeThong = [];
+
+      if (can('offer', 'xem') || role === 'Chuyên viên HR' || can('hoso', 'xem')) tasks.push(loadOfferChecks());
 
       await Promise.all(tasks);
 
@@ -713,9 +718,45 @@
         'Vượt khung': 'bg-rose-100 text-rose-700',
         'Blacklist': 'bg-rose-100 text-rose-700',
         'Ứng viên từ chối': 'bg-slate-100 text-slate-600',
+        'Đang chờ xóa dữ liệu': 'bg-rose-100 text-rose-700',
         'Đã đóng': 'bg-slate-100 text-slate-600'
       };
       return `<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap ${map[s] || 'bg-slate-100 text-slate-700'}">${esc(s)}</span>`;
+    }
+
+    /* ---------- ĐỢT 1: quyền lưu dữ liệu, điều kiện Offer ---------- */
+    const LY_DO_TU_CHOI = 'Ứng viên từ chối Offer';
+    function hetHanLuu(h) { return !!h.d_han_luu && Date.now() > new Date(h.d_han_luu).getTime(); }
+    // Hồ sơ không đạt phải xóa: ứng viên yêu cầu, không đồng ý lưu, hoặc hết hạn 24 tháng
+    function lyDoPhaiXoa(h) {
+      if (h.b_da_xoa) return '';
+      if (h.d_yeu_cau_xoa) return 'Ứng viên yêu cầu xóa';
+      if (h.s_trang_thai !== 'Không đạt') return '';
+      if (h.b_dong_y_luu_kho === false) return 'Không đồng ý lưu hồ sơ';
+      if (h.b_dong_y_luu_kho !== true) return 'Chưa có xác nhận đồng ý lưu';
+      return hetHanLuu(h) ? 'Đã hết hạn lưu 24 tháng' : '';
+    }
+    function hoSoPhaiXoa() { return db.dot1Ready ? db.tblHoSoUngTuyen.filter(lyDoPhaiXoa) : []; }
+    function hoSoConDuLieu() { return db.tblHoSoUngTuyen.filter(h => !h.b_da_xoa); }
+    function getOfferCheck(maHS) { return db.offerDuDieuKien.find(x => x.s_ma_hs === maHS) || null; }
+    // Đọc khung lương từ chữ, ví dụ "18 – 25 triệu" hoặc "15 – 20"
+    function parseKhungLuong(txt) {
+      const m = String(txt || '').replace(/,/g, '.').match(/(\d+(?:\.\d+)?)\s*(?:-|–|—|đến)\s*(\d+(?:\.\d+)?)/);
+      if (!m || +m[2] >= 1000) return { min: 0, max: 0 };
+      return { min: +m[1] * 1e6, max: +m[2] * 1e6 };
+    }
+    async function reloadHoSo() {
+      if (!can('hoso', 'xem')) return;
+      const { data, error } = await sb.from('tbl_ho_so_ung_tuyen').select('*').order('d_ngay_nop', { ascending: false });
+      if (!error) db.tblHoSoUngTuyen = data || [];
+    }
+    async function loadOfferChecks() {
+      const { data, error } = await sb.rpc('ho_so_du_dieu_kien_offer');
+      db.dot1Ready = !error;
+      db.offerDuDieuKien = error ? [] : (data || []);
+    }
+    function dot1Notice() {
+      return `<div class="card p-4 border-amber-300 bg-amber-50 text-sm text-amber-900">Chưa cập nhật cơ sở dữ liệu cho phần này. Chạy file <strong>ATS_Buoc5_Dot1.sql</strong> trong Supabase → SQL Editor, rồi bấm <strong>↻ Đồng bộ dữ liệu</strong>.</div>`;
     }
 
     function getUV(maUV) { return db.tblUngVien.find(x => x.s_ma_uv === maUV) || { s_ho_ten:'Ứng viên', s_email:'', s_so_dien_thoai:'' }; }
@@ -963,7 +1004,7 @@
         email: state.currentUser?.s_email || '',
         phone: state.currentUser?.s_so_dien_thoai || '',
         extra: '', salary: '', expYears: '1', edu: '', lang: '', skills: '',
-        consentData: false, consentPool: true
+        consentData: false, consentPool: false
       };
       render();
       window.scrollTo(0, 0);
@@ -1034,7 +1075,7 @@
               </label>
               <label class="flex items-start gap-2 cursor-pointer">
                 <input id="app-consent-pool" type="checkbox" ${d.consentPool?'checked':''} onchange="state.appDraft.consentPool=this.checked" class="mt-1 rounded border-slate-300 text-brand-600" />
-                <span>Đồng ý lưu hồ sơ vào kho ứng viên để được liên hệ cho vị trí phù hợp sau này.</span>
+                <span>Đồng ý lưu hồ sơ vào kho ứng viên tối đa 24 tháng để được liên hệ cho vị trí phù hợp sau này. <span class="text-slate-500">Không chọn thì dữ liệu của bạn sẽ được xóa nếu không trúng tuyển.</span></span>
               </label>
             </div>
             <button id="btn-submit-app" type="submit" class="px-6 py-2.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white font-semibold text-sm transition disabled:opacity-60">Nộp hồ sơ</button>
@@ -1112,6 +1153,7 @@
         const maTraCuu = data.ma_tra_cuu;
         state.lookupCode = maTraCuu;
         state.lookupEmail = d.email.trim();
+        await sb.rpc('cap_nhat_dong_y_luu', { p_ma_tra_cuu: maTraCuu, p_email: d.email.trim(), p_dong_y: !!d.consentPool });
         showToast('Nộp hồ sơ thành công!', 'success');
         openModal(`
           <div class="p-6 text-center space-y-4">
@@ -1222,6 +1264,8 @@
                 </div>
               ` : ''}
 
+              ${'b_dong_y_luu_kho' in hs ? renderDataRights(hs) : ''}
+
               <div>
                 <h3 class="text-sm font-bold text-slate-800 mb-2">Lịch sử xử lý</h3>
                 <ul class="space-y-2 text-sm">
@@ -1230,6 +1274,49 @@
               </div>
             </div>` : ''}
         </div>`;
+    }
+
+    function renderDataRights(hs) {
+      if (hs.d_yeu_cau_xoa) return `
+        <div class="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">Bạn đã yêu cầu xóa dữ liệu lúc <strong>${esc(fmtDateTime(hs.d_yeu_cau_xoa))}</strong>. Phòng Nhân sự sẽ xóa thông tin cá nhân và tệp CV. Sau khi xóa, mã tra cứu này không còn dùng được.</div>`;
+      return `
+        <div class="border-t border-slate-100 pt-4 space-y-3">
+          <h3 class="text-sm font-bold text-navy-800">Dữ liệu cá nhân của bạn</h3>
+          <label class="flex items-start gap-2 text-sm text-slate-700 cursor-pointer">
+            <input id="lk-consent" type="checkbox" ${hs.b_dong_y_luu_kho ? 'checked' : ''} onchange="toggleConsent(this)" class="mt-1 rounded border-slate-300 text-brand-600" />
+            <span>Cho phép lưu hồ sơ vào kho ứng viên tối đa 24 tháng để được liên hệ khi có vị trí phù hợp.${hs.d_han_luu ? ` Hạn lưu: <strong>${esc(fmtDate(hs.d_han_luu))}</strong>.` : ''}</span>
+          </label>
+          <button type="button" onclick="openDeleteRequestModal()" class="text-sm font-semibold text-rose-600 hover:underline">Yêu cầu xóa dữ liệu của tôi</button>
+        </div>`;
+    }
+
+    async function toggleConsent(el) {
+      el.disabled = true;
+      const { error } = await sb.rpc('cap_nhat_dong_y_luu', { p_ma_tra_cuu: state.lookupCode.trim(), p_email: state.lookupEmail.trim(), p_dong_y: el.checked });
+      if (error) showToast('Chưa lưu được lựa chọn: ' + error.message, 'error');
+      else showToast(el.checked ? 'Đã ghi nhận: bạn đồng ý lưu hồ sơ.' : 'Đã ghi nhận: không lưu hồ sơ vào kho.', 'success');
+      await doLookup();
+    }
+
+    function openDeleteRequestModal() {
+      openModal(`
+        <div class="p-6 space-y-4 text-sm">
+          <h3 class="text-lg font-bold text-slate-900">Yêu cầu xóa dữ liệu?</h3>
+          <p class="text-slate-600">Hồ sơ sẽ <strong>dừng xử lý ngay</strong>, thông tin cá nhân và tệp CV sẽ được xóa. Bạn không thể hoàn tác.</p>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-lg border">Giữ lại hồ sơ</button>
+            <button type="button" onclick="requestDeletion(this)" class="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold">Xóa dữ liệu của tôi</button>
+          </div>
+        </div>`, 'max-w-md');
+    }
+
+    async function requestDeletion(btn) {
+      btn.disabled = true;
+      const { error } = await sb.rpc('yeu_cau_xoa_du_lieu', { p_ma_tra_cuu: state.lookupCode.trim(), p_email: state.lookupEmail.trim() });
+      if (error) { btn.disabled = false; showToast(error.message, 'error'); return; }
+      closeModal();
+      showToast('Đã gửi yêu cầu xóa dữ liệu.', 'success');
+      await doLookup();
     }
 
     async function doLookup() {
@@ -1861,6 +1948,7 @@
       const u = state.currentUser;
       const overdueCount = db.tblHoSoUngTuyen.filter(isOverdue48h).length;
       const pendingTestsCount = db.tblBaiLamUngVien.filter(b => b.s_trang_thai === 'Đã nộp').length;
+      const phaiXoaCount = hoSoPhaiXoa().length;
       const visibleNav = NAV_ITEMS.filter(item => canAccessPage(item.id));
       let content = '';
       switch (state.internalPage) {
@@ -1890,6 +1978,7 @@
                 <button onclick="state.internalPage='${item.id}';state.mobileMenuOpen=false;render();" class="w-full flex items-center justify-between text-left px-5 py-2.5 text-sm font-medium transition ${state.internalPage===item.id ? 'bg-navy-700 text-white border-l-4 border-blue-400 pl-4' : 'text-blue-100 hover:bg-white/10'}">
                   <span>${item.label}</span>
                   ${item.id === 'tests' && pendingTestsCount ? `<span class="px-1.5 py-0.5 rounded-full bg-amber-400 text-navy-900 text-[10px] font-bold">${pendingTestsCount}</span>` : ''}
+                  ${item.id === 'pool' && phaiXoaCount ? `<span title="Hồ sơ cần xóa dữ liệu" class="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold">${phaiXoaCount}</span>` : ''}
                 </button>`).join('')}
             </nav>
             <div class="p-4 border-t border-white/10 text-xs space-y-2">
@@ -2242,21 +2331,32 @@
     }
 
     function openNewJobModal() {
-      const approved = db.tblYeuCauTuyenDung.filter(r => r.s_trang_thai === 'Đã duyệt');
+      // Chỉ lấy yêu cầu đã duyệt và chưa có tin
+      const approved = db.tblYeuCauTuyenDung.filter(r => r.s_trang_thai === 'Đã duyệt' && !db.tblTinTuyenDung.some(t => t.s_ma_yc === r.s_ma_yc));
+      if (!approved.length) {
+        openModal(`
+          <div class="p-6 space-y-4 text-sm">
+            <h3 class="text-lg font-bold text-slate-900">Chưa có yêu cầu nào để đăng tin</h3>
+            <p class="text-slate-600">Tin tuyển dụng phải được tạo từ yêu cầu đã duyệt. Hãy lập yêu cầu và chờ Ban Giám đốc duyệt. Tin đã đóng thì dùng nút <strong>Đăng lại</strong>.</p>
+            <div class="flex justify-end gap-2">
+              <button onclick="closeModal()" class="px-4 py-2 rounded-lg border">Đóng</button>
+              <button onclick="closeModal();state.internalPage='requisitions';render();" class="px-5 py-2 rounded-lg bg-brand-600 text-white font-semibold">Đến Yêu cầu tuyển dụng</button>
+            </div>
+          </div>`, 'max-w-md');
+        return;
+      }
       openModal(`
         <form onsubmit="createJobPosting(event)" class="p-6 space-y-4 text-sm">
           <div class="flex justify-between items-center">
             <h3 class="text-lg font-bold text-slate-900">Đăng tin tuyển dụng mới (UC03)</h3>
             <button type="button" onclick="closeModal()" class="text-slate-400 text-xl font-bold">&times;</button>
           </div>
-          ${approved.length ? `
             <div>
-              <label class="block text-xs font-semibold mb-1">Liên kết yêu cầu đã duyệt (tùy chọn)</label>
-              <select id="nj-req" onchange="prefillJobFromReq(this.value)" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
-                <option value="">-- Tạo tin trực tiếp --</option>
-                ${approved.map(r => `<option value="${esc(r.s_ma_yc)}">${esc(r.s_ten_vt)} (${esc(r.s_ma_yc)})</option>`).join('')}
+              <label class="block text-xs font-semibold mb-1">Yêu cầu đã duyệt *</label>
+              <select id="nj-req" required onchange="prefillJobFromReq(this.value)" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">
+                ${approved.map(r => `<option value="${esc(r.s_ma_yc)}">${esc(r.s_ten_vt)} · ${r.i_so_luong} người (${esc(r.s_ma_yc)})</option>`).join('')}
               </select>
-            </div>` : ''}
+            </div>
           <div><label class="block text-xs font-semibold mb-1">Tiêu đề tin *</label><input id="nj-title" required placeholder="VD: Lập trình viên ReactJS" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
           <div class="grid grid-cols-2 gap-3">
             <div><label class="block text-xs font-semibold mb-1">Phòng ban *</label><select id="nj-dept" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${db.tblPhongBan.map(p=>`<option value="${esc(p.s_ma_pb)}">${esc(p.s_ten_pb)}</option>`).join('')}</select></div>
@@ -2274,6 +2374,7 @@
             <button type="submit" class="px-5 py-2 rounded-lg bg-brand-600 text-white font-semibold">Đăng lên Career Site</button>
           </div>
         </form>`);
+      prefillJobFromReq(approved[0].s_ma_yc);
     }
 
     function prefillJobFromReq(maYC) {
@@ -2281,7 +2382,7 @@
       if (!r) return;
       document.getElementById('nj-title').value = r.s_ten_vt || '';
       document.getElementById('nj-dept').value = r.s_ma_pb || '';
-      document.getElementById('nj-sal').value = r.s_ngan_sach ? r.s_ngan_sach + ' triệu' : '';
+      document.getElementById('nj-sal').value = r.s_ngan_sach ? (/triệu/i.test(r.s_ngan_sach) ? r.s_ngan_sach : r.s_ngan_sach + ' triệu') : '';
       document.getElementById('nj-dl').value = r.s_han_tuyen || '';
       document.getElementById('nj-desc').value = r.s_mo_ta || '';
       document.getElementById('nj-reqtxt').value = r.s_yeu_cau || '';
@@ -2333,7 +2434,7 @@
       const dropCols = ['Chờ sàng lọc', 'Đang làm bài test', 'Mời phỏng vấn', 'Chờ duyệt Offer', 'Không đạt']; // Đã gửi Offer, Nhận việc chỉ đổi từ trang Offer
       const canEdit = can('hoso', 'sua');
       const overdueCount = db.tblHoSoUngTuyen.filter(isOverdue48h).length;
-      const filtered = db.tblHoSoUngTuyen.filter(h => {
+      const filtered = hoSoConDuLieu().filter(h => {
         if (state.kanbanOverdueOnly && !isOverdue48h(h)) return false;
         if (state.kanbanJob && h.s_ma_tin !== state.kanbanJob) return false;
         if (state.kanbanSource && h.s_nguon_ho_so !== state.kanbanSource) return false;
@@ -2414,7 +2515,8 @@
           <div>
             <label class="block text-xs font-semibold mb-1">Lý do không đạt *</label>
             <textarea id="rj-note" required rows="3" placeholder="VD: Chưa đủ kinh nghiệm Java" class="w-full border border-slate-300 rounded-lg px-3 py-2"></textarea>
-            <p class="text-[11px] text-slate-500 mt-1">Lý do chỉ dùng nội bộ, hiện ở Kho ứng viên. Ứng viên không thấy nội dung này.</p>
+            <p class="text-[11px] text-slate-500 mt-1">Lý do chỉ dùng nội bộ, ứng viên không thấy nội dung này.</p>
+            ${db.dot1Ready ? `<p class="text-xs mt-2 p-2.5 rounded-lg ${h.b_dong_y_luu_kho ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-900'}">${h.b_dong_y_luu_kho ? 'Ứng viên đã đồng ý lưu hồ sơ: hồ sơ vào kho, hạn 24 tháng.' : 'Ứng viên chưa đồng ý lưu hồ sơ: hồ sơ vào danh sách cần xóa dữ liệu.'}</p>` : ''}
           </div>
           <div class="flex justify-end gap-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-rose-600 text-white rounded-lg font-semibold">Xác nhận không đạt</button></div>
         </form>`, 'max-w-md');
@@ -2438,14 +2540,17 @@
       if (!can('hoso', 'sua')) { showToast('Bạn không có quyền thay đổi trạng thái hồ sơ.', 'error'); return; }
       const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
       if (!h || h.s_trang_thai === newStatus) return;
+      if (h.d_yeu_cau_xoa) { showToast('Ứng viên đã yêu cầu xóa dữ liệu, không thể xử lý tiếp hồ sơ này.', 'error'); return; }
       // [SỬA] Loại hồ sơ phải có lý do (UC07 – luồng 3a)
       if (newStatus === 'Không đạt' && !lyDo) { openRejectModal(maHS); return; }
       const newHist = [{ t: nowStr(), m: `Chuyển trạng thái sang: ${newStatus} (${state.currentUser.s_ho_ten})` }, ...(Array.isArray(h.a_lich_su) ? h.a_lich_su : [])];
       const patch = { s_trang_thai: newStatus, a_lich_su: newHist };
-      if (newStatus === 'Không đạt') { patch.s_ma_kho = 'KHO01'; patch.s_ly_do_loai = lyDo; }
+      if (newStatus === 'Không đạt') { patch.s_ma_kho = h.b_dong_y_luu_kho || !db.dot1Ready ? 'KHO01' : null; patch.s_ly_do_loai = lyDo; }
+      else if (h.s_ma_kho) patch.s_ma_kho = null; // rời kho khi quay lại quy trình
       const { error } = await sb.from('tbl_ho_so_ung_tuyen').update(patch).eq('s_ma_hs', maHS);
       if (error) { showToast('Lỗi cập nhật trạng thái: ' + error.message, 'error'); return; }
       Object.assign(h, patch);
+      if (newStatus === 'Không đạt') await reloadHoSo(); // lấy hạn lưu do máy chủ tính
       await logAction('Chuyển trạng thái', `${getUV(h.s_ma_uv).s_ho_ten} → ${newStatus}`);
       showToast(`Đã chuyển hồ sơ sang "${newStatus}"`, 'success');
       render();
@@ -2927,7 +3032,7 @@
     function openAssignTestModal(preselectMaHS = '') {
       const openTests = db.tblBaiTest.filter(t => t.b_dang_mo);
       if (!openTests.length) { showToast('Chưa có đề test nào đang mở. Hãy tạo đề ở mục Bài test.', 'warning'); return; }
-      const cands = db.tblHoSoUngTuyen.filter(h => !['Không đạt','Blacklist'].includes(h.s_trang_thai));
+      const cands = db.tblHoSoUngTuyen.filter(h => !h.b_da_xoa && !['Không đạt','Blacklist'].includes(h.s_trang_thai));
       if (!cands.length) { showToast('Chưa có hồ sơ ứng viên nào để giao bài test.', 'warning'); return; }
       const selHS = cands.find(h => h.s_ma_hs === preselectMaHS) || cands[0];
       const matchedTest = openTests.find(t => t.s_ma_tin && t.s_ma_tin === selHS.s_ma_tin) || openTests[0];
@@ -3212,7 +3317,7 @@
     }
 
     function openNewInterviewModal() {
-      const cands = db.tblHoSoUngTuyen.filter(h => !['Không đạt','Blacklist'].includes(h.s_trang_thai));
+      const cands = db.tblHoSoUngTuyen.filter(h => !h.b_da_xoa && !['Không đạt','Blacklist'].includes(h.s_trang_thai));
       if (!cands.length) { showToast('Chưa có hồ sơ ứng viên nào để lên lịch phỏng vấn.', 'warning'); return; }
       const today = new Date().toISOString().split('T')[0];
       openModal(`
@@ -3428,141 +3533,254 @@
       render();
     }
 
-    /* ---------- 7. PHÊ DUYỆT OFFER (UC10, UC11) ---------- */
-    function renderOffers() {
+    /* ---------- 7. OFFER (UC10, UC11): NGƯỜI ĐỀ XUẤT KHÔNG TỰ DUYỆT ---------- */
+    function offerPerms(o) {
+      const u = state.currentUser;
+      const isHR = u.s_vai_tro === 'Chuyên viên HR';
       const canApprove = can('offer', 'sua');
+      const mine = !!o && (o.s_ma_nguoi_de_xuat ? o.s_ma_nguoi_de_xuat === u.s_ma_nd : o.s_nguoi_de_xuat === u.s_ho_ten);
+      return { canPropose: isHR || canApprove, canApprove, mine };
+    }
+
+    function renderOffers() {
       const o = db.tblOffer.find(x => x.s_ma_offer === state.selectedOfferId) || db.tblOffer[0];
+      const { canPropose, canApprove, mine } = offerPerms(o);
+      const row = (k, v) => `<div class="grid grid-cols-[130px_1fr] sm:grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">${k}</span><span>${v}</span></div>`;
+      const vuot = o && o.f_max_luong > 0 && Number(o.f_muc_luong) > Number(o.f_max_luong);
+      const waiting = o && o.s_trang_thai === 'Chờ duyệt';
       return `
         <div class="space-y-4">
+          ${db.dot1Ready ? '' : dot1Notice()}
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <p class="text-sm text-slate-600">Quản lý đề xuất và phê duyệt thư mời nhận việc theo khung lương.</p>
-            ${canApprove ? `<button onclick="openNewOfferModal()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold">+ Đề xuất Offer</button>` : ''}
+            <p class="text-sm text-slate-600">HR đề xuất, Ban Giám đốc duyệt. Người đề xuất không tự duyệt được Offer của mình.</p>
+            ${canPropose && db.dot1Ready ? `<button onclick="openNewOfferModal()" class="px-4 py-2 rounded-lg bg-brand-600 text-white text-sm font-semibold">+ Đề xuất Offer</button>` : ''}
           </div>
           ${o ? `
             <div class="grid grid-cols-1 lg:grid-cols-[0.95fr_1.45fr] gap-5">
               <div class="card p-5 h-fit overflow-x-auto">
                 <h3 class="font-bold text-slate-900 mb-3">Danh sách Offer (${db.tblOffer.length})</h3>
                 <table class="w-full text-sm text-left">
-                  <thead class="bg-slate-50 text-xs text-slate-600"><tr><th class="px-3 py-2">Ứng viên</th><th class="px-3 py-2">Đề xuất</th><th class="px-3 py-2">TT</th></tr></thead>
+                  <thead class="bg-slate-50 text-xs text-slate-600"><tr><th class="px-3 py-2">Ứng viên</th><th class="px-3 py-2">Đề xuất</th><th class="px-3 py-2">Trạng thái</th></tr></thead>
                   <tbody class="divide-y divide-slate-100">
                     ${db.tblOffer.map(item => `
                       <tr onclick="state.selectedOfferId='${esc(item.s_ma_offer)}';render();" class="cursor-pointer hover:bg-blue-50/50 ${item.s_ma_offer===o.s_ma_offer?'bg-blue-50 font-semibold':''}">
                         <td class="px-3 py-3">${esc(item.s_ten_uv)}</td>
-                        <td class="px-3 py-3">${(Number(item.f_muc_luong)/1000000).toFixed(1)} tr</td>
+                        <td class="px-3 py-3 whitespace-nowrap">${(Number(item.f_muc_luong)/1000000).toFixed(1).replace('.', ',')} tr</td>
                         <td class="px-3 py-3">${statusBadge(item.s_trang_thai)}</td>
                       </tr>`).join('')}
                   </tbody>
                 </table>
               </div>
-              <div class="card p-6 space-y-5">
+              <div class="card p-6 space-y-5 min-w-0">
                 <div class="flex flex-wrap items-start justify-between gap-3">
                   <div><h2 class="text-xl font-bold text-slate-900">${esc(o.s_ten_uv)}</h2><p class="text-xs text-slate-500 mt-0.5">${esc(o.s_vi_tri)} · ${esc(o.s_phong_ban)}</p></div>
                   ${statusBadge(o.s_trang_thai)}
                 </div>
                 <div class="border border-slate-200 rounded-xl overflow-hidden text-sm">
-                  <div class="grid grid-cols-[180px_1fr] bg-slate-50 font-semibold px-4 py-2.5 text-slate-600 text-xs"><span>Nội dung</span><span>Giá trị</span></div>
-                  <div class="grid grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">Mức lương đề xuất</span><span class="font-bold">${formatMoney(o.f_muc_luong)}/tháng</span></div>
-                  <div class="grid grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">Khung lương vị trí</span><span class="flex flex-wrap items-center gap-2">${esc(o.s_khung_luong || '—')} ${o.f_max_luong > 0 ? statusBadge(o.f_muc_luong >= o.f_min_luong && o.f_muc_luong <= o.f_max_luong ? 'Trong khung' : 'Vượt khung') : ''}</span></div>
-                  <div class="grid grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">Ngày nhận việc</span><span>${esc(o.d_ngay_nhan_viec || '—')}</span></div>
-                  <div class="grid grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">Điểm phỏng vấn</span><span>${esc(o.s_diem_pv || '—')}</span></div>
-                  <div class="grid grid-cols-[180px_1fr] px-4 py-3 border-t border-slate-100"><span class="text-slate-600">Người đề xuất</span><span>${esc(o.s_nguoi_de_xuat || '—')}</span></div>
+                  ${row('Mức lương đề xuất', `<strong>${formatMoney(o.f_muc_luong)}/tháng</strong>`)}
+                  ${row('Khung lương vị trí', `${esc(o.s_khung_luong || '—')} ${o.f_max_luong > 0 ? statusBadge(vuot ? 'Vượt khung' : 'Trong khung') : ''}`)}
+                  ${vuot && o.s_ly_do_vuot_khung ? row('Lý do vượt khung', `<span class="text-rose-700">${esc(o.s_ly_do_vuot_khung)}</span>`) : ''}
+                  ${row('Ngày nhận việc', esc(o.d_ngay_nhan_viec || '—'))}
+                  ${row('Kết quả hội đồng', esc(o.s_diem_pv || '—'))}
+                  ${row('Người đề xuất', esc(o.s_nguoi_de_xuat || '—'))}
+                  ${o.s_ma_nguoi_duyet ? row(o.s_trang_thai === 'Không duyệt' ? 'Người không duyệt' : 'Người duyệt', `${esc(getUserById(o.s_ma_nguoi_duyet)?.s_ho_ten || o.s_ma_nguoi_duyet)} · ${esc(fmtDateTime(o.d_ngay_duyet))}`) : ''}
+                  ${!waiting && o.s_y_kien ? row('Ý kiến phê duyệt', esc(o.s_y_kien)) : ''}
                 </div>
-                <div class="text-sm"><label class="block font-semibold text-slate-700 mb-1.5">Ý kiến phê duyệt</label><textarea id="of-comment" ${!canApprove?'disabled':''} rows="2" class="w-full border border-slate-300 rounded-lg px-3 py-2 disabled:bg-slate-50">${esc(o.s_y_kien || '')}</textarea></div>
-                <div class="flex flex-wrap gap-2">
-                  ${canApprove && o.s_trang_thai==='Chờ duyệt' ? `
+                ${waiting && canApprove && !mine ? `
+                  <div class="text-sm"><label for="of-comment" class="block font-semibold text-slate-700 mb-1.5">Ý kiến phê duyệt <span class="font-normal text-slate-500">(bắt buộc khi không duyệt)</span></label><textarea id="of-comment" rows="2" class="w-full border border-slate-300 rounded-lg px-3 py-2">${esc(o.s_y_kien || '')}</textarea></div>
+                  <div class="flex flex-wrap gap-2">
                     <button onclick="decideOffer('${esc(o.s_ma_offer)}','Đã duyệt')" class="px-5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold">Duyệt Offer</button>
-                    <button onclick="decideOffer('${esc(o.s_ma_offer)}','Không duyệt')" class="px-5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold">Không duyệt</button>` : ''}
-                  ${canApprove && o.s_trang_thai==='Đã duyệt' ? `<button onclick="decideOffer('${esc(o.s_ma_offer)}','Đã gửi Offer')" class="px-5 py-2.5 rounded-lg bg-brand-600 text-white text-sm font-semibold">Đánh dấu đã gửi Offer</button>` : ''}
-                  ${canApprove && o.s_trang_thai==='Đã gửi Offer' ? `
+                    <button onclick="decideOffer('${esc(o.s_ma_offer)}','Không duyệt')" class="px-5 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold">Không duyệt</button>
+                  </div>` : ''}
+                ${waiting && (!canApprove || mine) ? `<div class="p-3 rounded-lg bg-blue-50 text-navy-800 text-sm">${canApprove && mine ? 'Bạn là người đề xuất nên không tự duyệt được. Hãy chờ người khác trong Ban Giám đốc duyệt.' : 'Đang chờ Ban Giám đốc duyệt.'}</div>` : ''}
+                <div class="flex flex-wrap gap-2">
+                  ${canPropose && o.s_trang_thai==='Không duyệt' ? `<button onclick="openNewOfferModal('${esc(o.s_ma_offer)}')" class="px-5 py-2.5 rounded-lg bg-brand-600 text-white text-sm font-semibold">Điều chỉnh và gửi duyệt lại</button>` : ''}
+                  ${canPropose && o.s_trang_thai==='Đã duyệt' ? `<button onclick="decideOffer('${esc(o.s_ma_offer)}','Đã gửi Offer')" class="px-5 py-2.5 rounded-lg bg-brand-600 text-white text-sm font-semibold">Đánh dấu đã gửi Offer</button>` : ''}
+                  ${canPropose && o.s_trang_thai==='Đã gửi Offer' ? `
                     <button onclick="decideOffer('${esc(o.s_ma_offer)}','Ứng viên đồng ý')" class="px-5 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-semibold">Ứng viên đồng ý (Nhận việc)</button>
                     <button onclick="decideOffer('${esc(o.s_ma_offer)}','Ứng viên từ chối')" class="px-5 py-2.5 rounded-lg bg-slate-500 text-white text-sm font-semibold">Ứng viên từ chối</button>` : ''}
                 </div>
               </div>
-            </div>` : `<div class="card p-10 text-center text-sm text-slate-500">Chưa có đề xuất Offer nào. ${canApprove ? 'Bấm <strong>+ Đề xuất Offer</strong> để tạo mới.' : ''}</div>`}
+            </div>` : `<div class="card p-10 text-center text-sm text-slate-500">Chưa có đề xuất Offer nào. ${canPropose ? 'Bấm <strong>+ Đề xuất Offer</strong> để tạo mới.' : ''}</div>`}
         </div>`;
     }
 
-    function openNewOfferModal() {
-      const cands = db.tblHoSoUngTuyen.filter(h => !['Không đạt','Blacklist'].includes(h.s_trang_thai));
-      if (!cands.length) { showToast('Chưa có hồ sơ ứng viên phù hợp.', 'warning'); return; }
-      openModal(`
-        <form onsubmit="createOffer(event)" class="p-6 space-y-4 text-sm">
-          <div class="flex justify-between items-center"><h3 class="text-lg font-bold text-slate-900">Đề xuất Offer mới (UC10)</h3><button type="button" onclick="closeModal()" class="text-slate-400 text-xl font-bold">&times;</button></div>
-          <div><label class="block text-xs font-semibold mb-1">Ứng viên *</label><select id="no-hs" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${cands.map(h => `<option value="${esc(h.s_ma_hs)}">${esc(getUV(h.s_ma_uv).s_ho_ten)} — ${esc(h.s_vi_tri_label)}</option>`).join('')}</select></div>
-          <div class="grid grid-cols-2 gap-3">
-            <div><label class="block text-xs font-semibold mb-1">Mức lương đề xuất (VNĐ) *</label><input id="no-sal" type="number" min="1000000" step="500000" required value="18000000" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
-            <div><label class="block text-xs font-semibold mb-1">Ngày nhận việc</label><input id="no-date" placeholder="01/02/2027" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
-          </div>
-          <div><label class="block text-xs font-semibold mb-1">Ghi chú / Điểm PV</label><input id="no-note" placeholder="VD: Hội đồng đánh giá 4.2/5" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
-          <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold">Tạo đề xuất</button></div>
-        </form>`);
+    // Khung lương: ưu tiên danh mục vị trí, không có thì đọc từ mức lương trên tin
+    function khungLuongCuaHoSo(hs) {
+      const tin = db.tblTinTuyenDung.find(t => t.s_ma_tin === hs?.s_ma_tin);
+      const vt = tin?.s_ma_vt ? db.tblViTriTuyenDung.find(v => v.s_ma_vt === tin.s_ma_vt) : null;
+      if (Number(vt?.f_max_luong) > 0) return { min: Number(vt.f_min_luong || 0), max: Number(vt.f_max_luong), txt: vt.s_khung_luong || tin.s_muc_luong || '—', tin };
+      return { ...parseKhungLuong(tin?.s_muc_luong), txt: tin?.s_muc_luong || '—', tin };
     }
 
-    async function createOffer(e) {
+    function openNewOfferModal(maOffer = '') {
+      const old = maOffer ? db.tblOffer.find(x => x.s_ma_offer === maOffer) : null;
+      const cands = old ? [] : db.offerDuDieuKien.filter(x => db.tblHoSoUngTuyen.some(h => h.s_ma_hs === x.s_ma_hs));
+      if (!old && !cands.length) {
+        openModal(`
+          <div class="p-6 space-y-4 text-sm">
+            <h3 class="text-lg font-bold text-slate-900">Chưa có ứng viên đủ điều kiện</h3>
+            <p class="text-slate-600">Chỉ tạo được Offer khi hội đồng đã <strong>nộp phiếu</strong> và quá nửa số phiếu kết luận <strong>Đạt</strong>.</p>
+            <div class="flex justify-end"><button onclick="closeModal()" class="px-4 py-2 rounded-lg border">Đóng</button></div>
+          </div>`, 'max-w-md');
+        return;
+      }
+      openModal(`
+        <form onsubmit="submitOffer(event,'${esc(maOffer)}')" class="p-6 space-y-4 text-sm">
+          <div class="flex justify-between items-center"><h3 class="text-lg font-bold text-slate-900">${old ? 'Điều chỉnh Offer: ' + esc(old.s_ten_uv) : 'Đề xuất Offer mới'}</h3><button type="button" onclick="closeModal()" aria-label="Đóng" class="text-slate-400 text-xl font-bold">&times;</button></div>
+          ${old ? `${old.s_y_kien ? `<div class="p-3 rounded-lg bg-rose-50 text-rose-800">Lý do không duyệt: ${esc(old.s_y_kien)}</div>` : ''}` : `
+            <div><label for="no-hs" class="block text-xs font-semibold mb-1">Ứng viên hội đồng kết luận Đạt *</label><select id="no-hs" onchange="refreshOfferFrame()" class="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white">${cands.map(x => { const h = db.tblHoSoUngTuyen.find(y => y.s_ma_hs === x.s_ma_hs); return `<option value="${esc(x.s_ma_hs)}">${esc(getUV(h.s_ma_uv).s_ho_ten)} — ${esc(h.s_vi_tri_label)} (${x.so_dat}/${x.so_phieu} phiếu Đạt)</option>`; }).join('')}</select></div>`}
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div><label for="no-sal" class="block text-xs font-semibold mb-1">Mức lương đề xuất (VNĐ) *</label><input id="no-sal" type="number" min="1000000" step="100000" required value="${old ? Number(old.f_muc_luong) : ''}" oninput="refreshOfferFrame()" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+            <div><label for="no-date" class="block text-xs font-semibold mb-1">Ngày nhận việc</label><input id="no-date" value="${esc(old?.d_ngay_nhan_viec || '')}" placeholder="01/02/2027" class="w-full border border-slate-300 rounded-lg px-3 py-2" /></div>
+          </div>
+          <div id="no-frame" data-max="${old ? Number(old.f_max_luong || 0) : ''}" data-txt="${esc(old?.s_khung_luong || '')}" class="p-3 rounded-lg bg-slate-50 text-slate-700"></div>
+          <div id="no-over" class="hidden"><label for="no-over-reason" class="block text-xs font-semibold mb-1 text-rose-700">Lý do vượt khung lương *</label><textarea id="no-over-reason" rows="2" placeholder="VD: Ứng viên có 5 năm kinh nghiệm, đang có Offer nơi khác" class="w-full border border-slate-300 rounded-lg px-3 py-2">${esc(old?.s_ly_do_vuot_khung || '')}</textarea></div>
+          <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeModal()" class="px-4 py-2 border rounded-lg">Hủy</button><button id="no-submit" type="submit" class="px-5 py-2 bg-brand-600 text-white rounded-lg font-semibold disabled:opacity-60">Gửi duyệt</button></div>
+        </form>`);
+      refreshOfferFrame();
+    }
+
+    function refreshOfferFrame() {
+      const box = document.getElementById('no-frame');
+      const sel = document.getElementById('no-hs');
+      if (!box) return false;
+      let max = Number(box.dataset.max || 0), txt = box.dataset.txt;
+      if (sel) { const k = khungLuongCuaHoSo(db.tblHoSoUngTuyen.find(h => h.s_ma_hs === sel.value)); max = k.max; txt = k.txt; }
+      const over = max > 0 && Number(document.getElementById('no-sal').value) > max;
+      box.innerHTML = `Khung lương vị trí: <strong>${esc(txt || '—')}</strong>${over ? ' · <strong class="text-rose-700">Vượt khung, cần ghi lý do</strong>' : ''}`;
+      document.getElementById('no-over').classList.toggle('hidden', !over);
+      document.getElementById('no-over-reason').required = over;
+      return over;
+    }
+
+    async function submitOffer(e, maOffer) {
       e.preventDefault();
-      const maHS = document.getElementById('no-hs').value;
-      const hs = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
-      const tin = db.tblTinTuyenDung.find(t => t.s_ma_tin === hs.s_ma_tin);
-      const vt = tin?.s_ma_vt ? db.tblViTriTuyenDung.find(v => v.s_ma_vt === tin.s_ma_vt) : null;
-      const row = {
-        s_ma_offer: uid('OF'), s_ma_hs: maHS, s_ten_uv: getUV(hs.s_ma_uv).s_ho_ten, s_vi_tri: hs.s_vi_tri_label,
-        s_phong_ban: getDept(tin?.s_ma_pb).s_ten_pb, f_muc_luong: Number(document.getElementById('no-sal').value),
-        f_min_luong: Number(vt?.f_min_luong || 0), f_max_luong: Number(vt?.f_max_luong || 0),
-        s_khung_luong: vt?.s_khung_luong || tin?.s_muc_luong || '—',
-        d_ngay_nhan_viec: document.getElementById('no-date').value.trim(),
-        s_diem_pv: document.getElementById('no-note').value.trim(),
-        s_nguoi_de_xuat: state.currentUser.s_ho_ten, s_trang_thai: 'Chờ duyệt'
-      };
-      const { data, error } = await sb.from('tbl_offer').insert(row).select().single();
-      if (error) { showToast('Lỗi tạo Offer: ' + error.message, 'error'); return; }
-      db.tblOffer.unshift(data);
-      state.selectedOfferId = data.s_ma_offer;
-      if (can('hoso', 'sua')) await moveCandidateStatus(maHS, 'Chờ duyệt Offer', true);
-      await logAction('Đề xuất Offer', `${row.s_ten_uv} · ${formatMoney(row.f_muc_luong)}`);
-      closeModal(); showToast('Đã tạo đề xuất Offer!', 'success'); render();
+      const over = refreshOfferFrame();
+      const luong = Number(document.getElementById('no-sal').value);
+      const chung = { f_muc_luong: luong, d_ngay_nhan_viec: document.getElementById('no-date').value.trim(), s_ly_do_vuot_khung: over ? document.getElementById('no-over-reason').value.trim() : null, s_trang_thai: 'Chờ duyệt' };
+      if (over && !chung.s_ly_do_vuot_khung) { showToast('Mức lương vượt khung, hãy nhập lý do.', 'error'); return; }
+      const btn = document.getElementById('no-submit');
+      btn.disabled = true;
+      let res;
+      if (maOffer) {
+        res = await sb.from('tbl_offer').update(chung).eq('s_ma_offer', maOffer).select().single();
+      } else {
+        const maHS = document.getElementById('no-hs').value;
+        const hs = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
+        const k = khungLuongCuaHoSo(hs);
+        const kq = getOfferCheck(maHS);
+        res = await sb.from('tbl_offer').insert({
+          ...chung, s_ma_offer: uid('OF'), s_ma_hs: maHS, s_ten_uv: getUV(hs.s_ma_uv).s_ho_ten, s_vi_tri: hs.s_vi_tri_label,
+          s_phong_ban: getDept(k.tin?.s_ma_pb).s_ten_pb, f_min_luong: k.min, f_max_luong: k.max, s_khung_luong: k.txt,
+          s_diem_pv: `${kq.so_dat}/${kq.so_phieu} phiếu Đạt${kq.diem_tb != null ? ` · điểm TB ${String(kq.diem_tb).replace('.', ',')}/5` : ''}`,
+          s_nguoi_de_xuat: state.currentUser.s_ho_ten
+        }).select().single();
+      }
+      if (res.error) { btn.disabled = false; showToast('Lỗi gửi Offer: ' + res.error.message, 'error'); return; }
+      await afterOfferChange(res.data, maOffer ? 'Gửi duyệt lại Offer' : 'Đề xuất Offer');
+      closeModal();
+      showToast('Đã gửi Offer cho Ban Giám đốc duyệt!', 'success');
     }
 
     async function decideOffer(id, st) {
       const o = db.tblOffer.find(x => x.s_ma_offer === id);
       if (!o) return;
-      const comment = document.getElementById('of-comment')?.value || '';
-      const { error } = await sb.from('tbl_offer').update({ s_trang_thai: st, s_y_kien: comment }).eq('s_ma_offer', id);
-      if (error) { showToast('Lỗi cập nhật Offer: ' + error.message, 'error'); return; }
-      o.s_trang_thai = st; o.s_y_kien = comment;
-      if (st === 'Đã gửi Offer' && can('hoso', 'sua')) await moveCandidateStatus(o.s_ma_hs, 'Đã gửi Offer', true);
-      if (st === 'Ứng viên đồng ý' && can('hoso', 'sua')) await moveCandidateStatus(o.s_ma_hs, 'Nhận việc', true);
-      await logAction('Cập nhật Offer', `${o.s_ten_uv} → ${st}`);
-      showToast(`Offer của ${o.s_ten_uv}: ${st}!`, 'success'); render();
+      const patch = { s_trang_thai: st };
+      const c = document.getElementById('of-comment');
+      if (c) patch.s_y_kien = c.value.trim();
+      if (st === 'Không duyệt' && !patch.s_y_kien) { showToast('Hãy nhập lý do không duyệt.', 'error'); c?.focus(); return; }
+      const { data, error } = await sb.from('tbl_offer').update(patch).eq('s_ma_offer', id).select().single();
+      if (error) { showToast(error.message, 'error'); return; }
+      await afterOfferChange(data, 'Cập nhật Offer');
+      showToast(`Offer của ${o.s_ten_uv}: ${st}!`, 'success');
     }
 
-    /* ---------- 8. KHO ỨNG VIÊN (UC13) ---------- */
+    // Trạng thái hồ sơ do máy chủ đổi theo Offer, web chỉ tải lại
+    async function afterOfferChange(data, hanhDong) {
+      const idx = db.tblOffer.findIndex(x => x.s_ma_offer === data.s_ma_offer);
+      if (idx >= 0) db.tblOffer[idx] = data; else db.tblOffer.unshift(data);
+      state.selectedOfferId = data.s_ma_offer;
+      await Promise.all([reloadHoSo(), loadOfferChecks()]);
+      await logAction(hanhDong, `${data.s_ten_uv} · ${formatMoney(data.f_muc_luong)} → ${data.s_trang_thai}`);
+      render();
+    }
+
+    /* ---------- 8. KHO ỨNG VIÊN (UC13) & XÓA DỮ LIỆU ---------- */
     function renderTalentPool() {
       const canEdit = can('hoso', 'sua');
-      const pool = db.tblHoSoUngTuyen.filter(h => h.s_ma_kho === 'KHO01' || ['Không đạt','Blacklist'].includes(h.s_trang_thai));
-      const filtered = pool.filter(h => !state.poolSkill || getSkills(h.s_ma_hs).join(' ').toLowerCase().includes(state.poolSkill.toLowerCase()));
+      const phaiXoa = hoSoPhaiXoa();
+      const kho = hoSoConDuLieu().filter(h => (h.s_ma_kho === 'KHO01' || ['Không đạt','Blacklist'].includes(h.s_trang_thai)) && !phaiXoa.includes(h));
+      const tab = state.poolTab;
+      const list = (tab === 'xoa' ? phaiXoa : kho).filter(h => !state.poolSkill || getSkills(h.s_ma_hs).join(' ').toLowerCase().includes(state.poolSkill.toLowerCase()));
+      const tabBtn = (id, label, n) => `<button onclick="state.poolTab='${id}';render();" class="px-4 py-2 rounded-lg text-sm font-semibold ${tab===id?'bg-brand-600 text-white':'bg-white border border-slate-200 text-slate-700'}">${label} (${n})</button>`;
       return `
         <div class="space-y-5">
-          <div class="card p-5 flex flex-wrap gap-3 items-center justify-between">
-            <input value="${esc(state.poolSkill)}" oninput="state.poolSkill=this.value;render();" placeholder="Lọc theo kỹ năng (vd: Java, ReactJS)..." class="border border-slate-300 rounded-lg px-3 py-2 text-sm w-72" />
-            <span class="text-xs text-slate-500">Tổng hồ sơ trong kho: <strong>${filtered.length}</strong></span>
+          ${db.dot1Ready ? '' : dot1Notice()}
+          <div class="flex flex-wrap gap-3 items-center justify-between">
+            <div class="flex flex-wrap gap-2">${tabBtn('kho', 'Trong kho', kho.length)}${tabBtn('xoa', 'Cần xóa dữ liệu', phaiXoa.length)}</div>
+            <input value="${esc(state.poolSkill)}" oninput="state.poolSkill=this.value;render();" placeholder="Lọc theo kỹ năng (vd: Java, ReactJS)..." class="border border-slate-300 bg-white rounded-lg px-3 py-2 text-sm w-72 max-w-full" />
           </div>
-          ${filtered.length ? `
+          ${tab === 'xoa' ? `<p class="text-sm text-slate-600 max-w-3xl">Theo Điều 25 Luật Bảo vệ dữ liệu cá nhân, thông tin của người không được tuyển phải được xóa, trừ khi có thỏa thuận khác với họ. Hồ sơ ở đây không đủ điều kiện để giữ lại.</p>` : ''}
+          ${list.length ? `
             <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              ${filtered.map(h => {
+              ${list.map(h => {
                 const uv = getUV(h.s_ma_uv);
                 return `
-                  <div class="card p-5 space-y-3">
+                  <div class="card p-5 flex flex-col gap-3">
                     <div class="flex justify-between items-start gap-2">
-                      <div class="flex items-center gap-2.5">${renderAvatar(uv, 'w-10 h-10 text-xs')}<div><h4 class="font-bold text-slate-900">${esc(uv.s_ho_ten)}</h4><p class="text-xs text-slate-500">${esc(h.s_vi_tri_label)} · Match: ${h.i_diem_match}%</p></div></div>
-                      ${statusBadge(uv.b_blacklist ? 'Blacklist' : h.s_trang_thai)}
+                      <div class="flex items-center gap-2.5 min-w-0">${renderAvatar(uv, 'w-10 h-10 text-xs')}<div class="min-w-0"><h4 class="font-bold text-slate-900 truncate">${esc(uv.s_ho_ten)}</h4><p class="text-xs text-slate-500">${esc(h.s_vi_tri_label)} · Match: ${esc(h.i_diem_match)}%</p></div></div>
+                      ${statusBadge(uv.b_blacklist ? 'Blacklist' : h.s_ly_do_loai === LY_DO_TU_CHOI ? 'Ứng viên từ chối' : h.s_trang_thai)}
                     </div>
                     <div class="flex flex-wrap gap-1">${getSkills(h.s_ma_hs).map(k => `<span class="px-2 py-0.5 rounded bg-slate-100 text-xs">${esc(k)}</span>`).join('')}</div>
-                    <p class="text-xs text-rose-600">Lý do lần trước: ${esc(h.s_ly_do_loai || 'Chưa phù hợp thời điểm')}</p>
-                    ${canEdit ? `<button onclick="reEngageCandidate('${esc(h.s_ma_hs)}')" class="w-full py-2 rounded-lg text-xs font-semibold ${uv.b_blacklist?'bg-rose-100 text-rose-700 hover:bg-rose-200':'bg-brand-600 text-white hover:bg-brand-700'}">Gắn vào vị trí đang tuyển</button>` : ''}
+                    ${tab === 'xoa' ? `
+                      <p class="text-sm font-semibold text-rose-700">${esc(lyDoPhaiXoa(h))}${h.d_yeu_cau_xoa ? ` · ${esc(fmtDate(h.d_yeu_cau_xoa))}` : ''}</p>
+                      ${canEdit ? `<button onclick="openDeleteDataModal('${esc(h.s_ma_hs)}')" class="mt-auto w-full py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white">Xóa dữ liệu</button>` : ''}
+                    ` : `
+                      <p class="text-xs text-slate-600">Lý do lần trước: ${esc(h.s_ly_do_loai || 'Chưa ghi')}</p>
+                      ${h.d_han_luu ? `<p class="text-xs text-slate-600">Được lưu đến: <strong>${esc(fmtDate(h.d_han_luu))}</strong></p>` : ''}
+                      ${canEdit ? `<button onclick="reEngageCandidate('${esc(h.s_ma_hs)}')" class="mt-auto w-full py-2 rounded-lg text-xs font-semibold ${uv.b_blacklist?'bg-rose-100 text-rose-700 hover:bg-rose-200':'bg-brand-600 text-white hover:bg-brand-700'}">Đưa về Chờ sàng lọc</button>` : ''}
+                    `}
                   </div>`;
               }).join('')}
-            </div>` : `<div class="card p-10 text-center text-sm text-slate-500">Kho ứng viên hiện đang trống. Các hồ sơ chuyển sang <strong>Không đạt</strong> sẽ tự động được lưu vào đây.</div>`}
+            </div>` : `<div class="card p-10 text-center text-sm text-slate-500">${tab === 'xoa' ? 'Không có hồ sơ nào cần xóa dữ liệu.' : 'Kho ứng viên đang trống. Hồ sơ không đạt sẽ vào đây nếu ứng viên đồng ý lưu.'}</div>`}
         </div>`;
+    }
+
+    function openDeleteDataModal(maHS) {
+      const h = db.tblHoSoUngTuyen.find(x => x.s_ma_hs === maHS);
+      if (!h) return;
+      openModal(`
+        <div class="p-6 space-y-4 text-sm">
+          <h3 class="text-lg font-bold text-slate-900">Xóa dữ liệu của ${esc(getUV(h.s_ma_uv).s_ho_ten)}?</h3>
+          <p class="text-slate-600">Hệ thống xóa tệp CV, kỹ năng, bài test và thông tin liên hệ. Số liệu báo cáo vẫn giữ dưới dạng ẩn danh. <strong>Không thể hoàn tác.</strong></p>
+          <div class="flex justify-end gap-2">
+            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-lg border">Hủy</button>
+            <button type="button" onclick="deleteCandidateData('${esc(maHS)}',this)" class="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold disabled:opacity-60">Xóa dữ liệu</button>
+          </div>
+        </div>`, 'max-w-md');
+    }
+
+    async function deleteCandidateData(maHS, btn) {
+      btn.disabled = true; btn.textContent = 'Đang xóa...';
+      const fail = m => { btn.disabled = false; btn.textContent = 'Xóa dữ liệu'; showToast(m, 'error'); };
+      const path = getCV(maHS).s_storage_path;
+      if (path) {
+        // Storage trả về danh sách tệp đã xóa; rỗng nghĩa là không có quyền hoặc tệp không còn
+        const { data, error } = await sb.storage.from('cv-files').remove([path]);
+        if (error) return fail('Chưa xóa được tệp CV: ' + error.message);
+        if (!data?.length) {
+          const chk = await sb.storage.from('cv-files').createSignedUrl(path, 10);
+          if (chk.data?.signedUrl) return fail('Chưa có quyền xóa tệp CV. Hãy kiểm tra Storage → Policies của cv-files.');
+        }
+      }
+      const { error } = await sb.rpc('xoa_du_lieu_ung_vien', { p_ma_hs: maHS });
+      if (error) return fail(error.message);
+      await logAction('Xóa dữ liệu ứng viên', `Hồ sơ ${maHS}`);
+      await loadInternalData();
+      closeModal();
+      showToast('Đã xóa dữ liệu cá nhân của ứng viên.', 'success');
+      render();
     }
 
     async function reEngageCandidate(maHS) {
